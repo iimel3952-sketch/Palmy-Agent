@@ -37,7 +37,22 @@ import {
   signOutGitHub,
   startGitHubDeviceFlow,
 } from './lib/auth';
-import { derivedServerOrigin, fetchPalmyReply } from './lib/palmy';
+import {
+  AttachmentPayload,
+  derivedServerOrigin,
+  fetchPalmyReply,
+  sendWhatsAppMessage,
+  transcribeVoice,
+} from './lib/palmy';
+import * as ImagePicker from 'expo-image-picker';
+import * as DocumentPicker from 'expo-document-picker';
+import {
+  RecordingPresets,
+  requestRecordingPermissionsAsync,
+  setAudioModeAsync,
+  useAudioRecorder,
+} from 'expo-audio';
+import { File } from 'expo-file-system';
 
 // Palmy Agent — clean dark chat design in the style of the ChatGPT mobile
 // app (near-black background, minimal top bar, history drawer, pill
@@ -45,8 +60,11 @@ import { derivedServerOrigin, fetchPalmyReply } from './lib/palmy';
 // app does not claim to be ChatGPT. GitHub sign-in (OAuth device flow,
 // saved in secure storage) and Face ID unlock are live in lib/auth.ts.
 // Palmy mode replies are live through the server-side proxy in
-// server/palmy-proxy.js (no API key in the app). WhatsApp/ChatGPT/Grok/
-// Outlook/TestFlight are not connected yet and say so honestly.
+// server/palmy-proxy.js (no API key in the app). Photo/file attach and
+// voice input are real (pickers + recorder in Expo Go; voice transcribed
+// server-side). WhatsApp mode sends through the approved Palmy Agent
+// WhatsApp route on the server, after Ji confirms. ChatGPT/Grok/Outlook/
+// TestFlight are not connected yet and say so honestly.
 
 const MODES = ['Palmy', 'WhatsApp', 'ChatGPT', 'Grok'];
 const TABS: { tab: Tab; hint: string }[] = [
@@ -65,6 +83,31 @@ const SUGGESTIONS = [
 ];
 
 type Msg = typeof messages.$inferSelect;
+type Attachment = {
+  name: string;
+  uri: string;
+  mimeType: string;
+  size: number | null;
+  kind: 'photo' | 'file';
+};
+const MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
+const READABLE_MIME =
+  /^(image\/(png|jpe?g|webp|gif|heic|heif)|application\/pdf|text\/plain)$/i;
+function formatSize(bytes: number | null | undefined): string {
+  if (!bytes) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+function guessMime(name: string, fallback: string): string {
+  const ext = name.split('.').pop()?.toLowerCase() ?? '';
+  const map: Record<string, string> = {
+    jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp',
+    gif: 'image/gif', heic: 'image/heic', heif: 'image/heif', pdf: 'application/pdf',
+    txt: 'text/plain',
+  };
+  return map[ext] ?? fallback;
+}
 type Draft = typeof codingDrafts.$inferSelect;
 type Thread = { id: string; mode: string; title: string; updatedAt: number };
 
@@ -104,7 +147,18 @@ export default function App() {
   const [palmyTyping, setPalmyTyping] = useState(false);
   const [palmyError, setPalmyError] = useState<string | null>(null);
   const [palmyEndpoint, setPalmyEndpoint] = useState('');
-  const failedPalmy = useRef<{ body: string; conversationId: string } | null>(null);
+  const failedPalmy = useRef<{
+    body: string;
+    conversationId: string;
+    attachment: Attachment | null;
+  } | null>(null);
+  const [attachment, setAttachment] = useState<Attachment | null>(null);
+  const [recording, setRecording] = useState(false);
+  const [recordSecs, setRecordSecs] = useState(0);
+  const [transcribing, setTranscribing] = useState(false);
+  const [voiceNote, setVoiceNote] = useState<string | null>(null);
+  const recorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
+  const recordTimer = useRef<ReturnType<typeof setInterval> | null>(null);
   const listRef = useRef<FlatList<Msg>>(null);
 
   // GitHub sign-in (saved in secure storage, restored on launch)
@@ -361,6 +415,8 @@ export default function App() {
     setPlusMenuOpen(false);
     setPalmyError(null);
     failedPalmy.current = null;
+    setAttachment(null);
+    setVoiceNote(null);
   }
 
   function openThread(thread: Thread) {
@@ -389,12 +445,46 @@ export default function App() {
   }
 
   const NOT_CONNECTED_REASON: Record<string, string> = {
-    WhatsApp: 'WhatsApp is not connected yet — it is waiting on an approved WhatsApp route. Your message was saved locally only — nothing was sent.',
     ChatGPT: 'ChatGPT is not connected yet — it needs OpenAI API access/credits connected on the server. Your message was saved locally only — nothing was sent.',
     Grok: 'Grok is not connected yet — it needs xAI API access added through the secure page. Your message was saved locally only — nothing was sent.',
   };
 
-  async function requestPalmyReply(body: string, threadId: string) {
+  async function attachmentPayload(att: Attachment | null): Promise<{
+    payload: AttachmentPayload | null;
+    note: string;
+  }> {
+    if (!att) return { payload: null, note: '' };
+    if (!READABLE_MIME.test(att.mimeType)) {
+      return {
+        payload: null,
+        note: ` [Attached: ${att.name} (${att.mimeType || 'unknown type'}) — this file type cannot be read by Palmy yet, so the file itself was NOT uploaded; it is saved on this iPhone only.]`,
+      };
+    }
+    if (att.size && att.size > MAX_UPLOAD_BYTES) {
+      return {
+        payload: null,
+        note: ` [Attached: ${att.name} (${formatSize(att.size)}) — over the 8 MB upload limit, so the file itself was NOT uploaded; it is saved on this iPhone only.]`,
+      };
+    }
+    try {
+      const base64 = await new File(att.uri).base64();
+      return {
+        payload: { name: att.name, mimeType: att.mimeType, base64 },
+        note: ` [Attached: ${att.name} — included with this message.]`,
+      };
+    } catch {
+      return {
+        payload: null,
+        note: ` [Attached: ${att.name} — could not read the file to upload it; it is saved on this iPhone only.]`,
+      };
+    }
+  }
+
+  async function requestPalmyReply(
+    body: string,
+    threadId: string,
+    att: Attachment | null = null,
+  ) {
     setPalmyTyping(true);
     setPalmyError(null);
     try {
@@ -406,17 +496,21 @@ export default function App() {
           content: m.body,
         }));
       // On Retry the user message is already the last saved one.
+      const { payload, note } = await attachmentPayload(att);
+      const content = (body || (att ? `Look at this attachment: ${att.name}` : '')) + note;
       const last = history[history.length - 1];
-      if (!last || last.role !== 'user' || last.content !== body) {
-        history.push({ role: 'user', content: body });
+      if (last && last.role === 'user' && (last.content === body || !body)) {
+        history[history.length - 1] = { role: 'user', content };
+      } else {
+        history.push({ role: 'user', content });
       }
-      const reply = await fetchPalmyReply(history, palmyEndpoint);
+      const reply = await fetchPalmyReply(history, palmyEndpoint, payload);
       await db.insert(messages).values({
         mode: 'Palmy', conversationId: threadId, role: 'assistant', body: reply, createdAt: Date.now(),
       });
       failedPalmy.current = null;
     } catch (e) {
-      failedPalmy.current = { body, conversationId: threadId };
+      failedPalmy.current = { body, conversationId: threadId, attachment: att };
       setPalmyError(e instanceof Error ? e.message : 'Palmy could not reply. Tap Retry.');
     } finally {
       setPalmyTyping(false);
@@ -425,22 +519,182 @@ export default function App() {
     }
   }
 
-  async function send(text?: string) {
-    const body = (text ?? input).trim();
-    if (!body || palmyTyping) return;
-    setInput('');
+  async function pickPhoto() {
     setPlusMenuOpen(false);
+    try {
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        Alert.alert(
+          'Photo access needed',
+          'Allow photo access for Expo Go in iOS Settings to attach a photo. Nothing was attached.',
+        );
+        return;
+      }
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        quality: 0.85,
+      });
+      if (result.canceled || !result.assets?.length) return;
+      const asset = result.assets[0];
+      const name = asset.fileName || `photo-${Date.now()}.jpg`;
+      setAttachment({
+        name,
+        uri: asset.uri,
+        mimeType: asset.mimeType || guessMime(name, 'image/jpeg'),
+        size: asset.fileSize ?? null,
+        kind: 'photo',
+      });
+    } catch (e) {
+      Alert.alert('Could not attach photo', e instanceof Error ? e.message : 'Photo picker failed.');
+    }
+  }
+
+  async function pickFile() {
+    setPlusMenuOpen(false);
+    try {
+      const result = await DocumentPicker.getDocumentAsync({
+        copyToCacheDirectory: true,
+        multiple: false,
+      });
+      if (result.canceled || !result.assets?.length) return;
+      const asset = result.assets[0];
+      setAttachment({
+        name: asset.name,
+        uri: asset.uri,
+        mimeType: asset.mimeType || guessMime(asset.name, 'application/octet-stream'),
+        size: asset.size ?? null,
+        kind: 'file',
+      });
+    } catch (e) {
+      Alert.alert('Could not attach file', e instanceof Error ? e.message : 'File picker failed.');
+    }
+  }
+
+  async function startVoice() {
+    setPlusMenuOpen(false);
+    if (recording || transcribing) return;
+    try {
+      const perm = await requestRecordingPermissionsAsync();
+      if (!perm.granted) {
+        setVoiceNote('Microphone access is off. Allow microphone for Expo Go in iOS Settings, then tap the mic again.');
+        return;
+      }
+      await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
+      await recorder.prepareToRecordAsync();
+      recorder.record();
+      setRecording(true);
+      setRecordSecs(0);
+      setVoiceNote(null);
+      recordTimer.current = setInterval(() => setRecordSecs((v) => v + 1), 1000);
+    } catch (e) {
+      setVoiceNote(e instanceof Error ? `Could not start recording: ${e.message}` : 'Could not start recording.');
+    }
+  }
+
+  async function stopVoice(cancel: boolean) {
+    if (!recording) return;
+    if (recordTimer.current) clearInterval(recordTimer.current);
+    setRecording(false);
+    try {
+      await recorder.stop();
+    } catch {
+      // fall through to uri check / honest error below
+    }
+    await setAudioModeAsync({ allowsRecording: false }).catch(() => {});
+    if (cancel) {
+      setVoiceNote('Voice recording cancelled — nothing was transcribed or sent.');
+      return;
+    }
+    const uri = recorder.uri;
+    if (!uri) {
+      setVoiceNote('Recording produced no audio file. Try again.');
+      return;
+    }
+    setTranscribing(true);
+    setVoiceNote('Transcribing on the Palmy server…');
+    try {
+      const base64 = await new File(uri).base64();
+      const transcript = await transcribeVoice(
+        { base64, mimeType: 'audio/m4a' },
+        palmyEndpoint,
+      );
+      if (transcript.toLowerCase().includes('(no speech heard)')) {
+        setVoiceNote('No speech heard — nothing was added. Tap the mic and try again.');
+      } else {
+        setInput(input.trim() ? `${input.trim()} ${transcript}` : transcript);
+        setVoiceNote('Transcript added below — review it, then tap send.');
+      }
+    } catch (e) {
+      setVoiceNote(
+        e instanceof Error
+          ? `Transcription failed: ${e.message} Nothing was added.`
+          : 'Transcription failed. Nothing was added.',
+      );
+    } finally {
+      setTranscribing(false);
+    }
+  }
+
+  function send(text?: string) {
+    const body = (text ?? input).trim();
+    const att = text ? null : attachment;
+    if ((!body && !att) || palmyTyping || recording || transcribing) return;
+    if (mode === 'WhatsApp') {
+      // Ji approval before every WhatsApp send.
+      Alert.alert(
+        'Send on WhatsApp?',
+        `This sends your message to you on WhatsApp via Palmy Agent (approved route).${att ? ` The attachment (${att.name}) stays on this iPhone only — WhatsApp mode sends text only.` : ''}`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Send', onPress: () => { void doSend(body, att); } },
+        ],
+      );
+      return;
+    }
+    void doSend(body, att);
+  }
+
+  async function doSend(body: string, att: Attachment | null) {
+    setInput('');
+    setAttachment(null);
+    setPlusMenuOpen(false);
+    setVoiceNote(null);
     await db.insert(messages).values({
-      mode, conversationId, role: 'user', body, createdAt: Date.now(),
+      mode,
+      conversationId,
+      role: 'user',
+      body,
+      attachmentName: att?.name ?? null,
+      attachmentUri: att?.uri ?? null,
+      attachmentMime: att?.mimeType ?? null,
+      attachmentSize: att?.size ?? null,
+      attachmentKind: att?.kind ?? null,
+      createdAt: Date.now(),
     });
     await load();
     requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: true }));
     if (mode === 'Palmy') {
-      await requestPalmyReply(body, conversationId);
+      await requestPalmyReply(body, conversationId, att);
       return;
     }
-    const reply = NOT_CONNECTED_REASON[mode]
-      ?? `${mode} is not connected yet in this app. Your message was saved locally only — nothing was sent.`;
+    let reply: string;
+    if (mode === 'WhatsApp') {
+      try {
+        const detail = await sendWhatsAppMessage(
+          body || `(attachment only: ${att?.name ?? 'file'})`,
+          palmyEndpoint,
+        );
+        reply = `${detail}${att ? ` Attachment ${att.name} was saved on this iPhone only — it was not sent on WhatsApp.` : ''}`;
+      } catch (e) {
+        reply = e instanceof Error
+          ? `WhatsApp send failed: ${e.message} Your message is saved on this iPhone.`
+          : 'WhatsApp send failed. Your message is saved on this iPhone.';
+      }
+    } else {
+      reply = NOT_CONNECTED_REASON[mode]
+        ?? `${mode} is not connected yet in this app. Your message was saved locally only — nothing was sent.`;
+      if (att) reply += ` Attachment ${att.name} was saved on this iPhone only — not uploaded anywhere.`;
+    }
     await db.insert(messages).values({
       mode, conversationId, role: 'assistant', body: reply, createdAt: Date.now(),
     });
@@ -451,7 +705,7 @@ export default function App() {
   async function retryPalmy() {
     const failed = failedPalmy.current;
     if (!failed || palmyTyping) return;
-    await requestPalmyReply(failed.body, failed.conversationId);
+    await requestPalmyReply(failed.body, failed.conversationId, failed.attachment);
   }
 
   async function saveDraft() {
@@ -541,7 +795,7 @@ export default function App() {
     );
   }
 
-  const canSend = input.trim().length > 0 && !palmyTyping;
+  const canSend = (input.trim().length > 0 || !!attachment) && !palmyTyping && !recording && !transcribing;
 
   if (!authReady) {
     return (
@@ -620,7 +874,11 @@ export default function App() {
               <View style={{ flex: 1 }}>
                 <Text style={s.modeRowTitle}>{m === 'Palmy' ? 'Palmy Agent' : m}</Text>
                 <Text style={s.modeRowHint}>
-                  {m === 'Palmy' ? 'Live replies · saved on this iPhone' : 'Not connected yet — saved locally only'}
+                  {m === 'Palmy'
+                    ? 'Live replies · attach + voice work'
+                    : m === 'WhatsApp'
+                      ? 'Live via Palmy Agent WhatsApp — asks before sending'
+                      : 'Not connected yet — saved locally only'}
                 </Text>
               </View>
               {mode === m && <Text style={s.check}>✓</Text>}
@@ -643,8 +901,10 @@ export default function App() {
               </View>
               <Text style={s.emptyNote}>
                 {mode === 'Palmy'
-                  ? 'Palmy replies are live through the server. Messages save on this iPhone in SQLite.'
-                  : `${mode} is not connected yet — messages save locally only.`}
+                  ? 'Palmy replies are live. Tap + to attach a photo/file, mic to talk. Messages save on this iPhone.'
+                  : mode === 'WhatsApp'
+                    ? 'WhatsApp mode sends to you on WhatsApp via Palmy Agent — it asks before every send.'
+                    : `${mode} is not connected yet — messages save locally only.`}
               </Text>
             </View>
           ) : (
@@ -657,7 +917,16 @@ export default function App() {
               onContentSizeChange={() => listRef.current?.scrollToEnd({ animated: false })}
               renderItem={({ item }) => item.role === 'user' ? (
                 <View style={s.userBubble}>
-                  <Text style={s.messageText}>{item.body}</Text>
+                  {!!item.attachmentUri && item.attachmentKind === 'photo' && (
+                    <Image source={{ uri: item.attachmentUri }} style={s.attachThumb} />
+                  )}
+                  {!!item.attachmentName && (
+                    <Text style={s.attachLabel}>
+                      {item.attachmentKind === 'photo' ? 'Photo' : 'File'}: {item.attachmentName}
+                      {item.attachmentSize ? ` · ${formatSize(item.attachmentSize)}` : ''}
+                    </Text>
+                  )}
+                  {!!item.body && <Text style={s.messageText}>{item.body}</Text>}
                 </View>
               ) : (
                 <Text style={s.assistantText}>{item.body}</Text>
@@ -667,12 +936,13 @@ export default function App() {
 
           {plusMenuOpen && (
             <View style={s.plusMenu}>
-              <Pressable
-                style={s.plusRow}
-                onPress={() => { setPlusMenuOpen(false); notConnected('Photo/file attach'); }}
-              >
-                <Text style={s.plusRowText}>Attach photo or file</Text>
-                <Text style={s.plusRowHint}>Not connected yet</Text>
+              <Pressable style={s.plusRow} onPress={pickPhoto}>
+                <Text style={s.plusRowText}>Attach photo</Text>
+                <Text style={s.plusRowHint}>From your photo library</Text>
+              </Pressable>
+              <Pressable style={s.plusRow} onPress={pickFile}>
+                <Text style={s.plusRowText}>Attach file</Text>
+                <Text style={s.plusRowHint}>PDF, text, and more from Files</Text>
               </Pressable>
               <Pressable
                 style={s.plusRow}
@@ -681,12 +951,9 @@ export default function App() {
                 <Text style={s.plusRowText}>New coding draft</Text>
                 <Text style={s.plusRowHint}>Saved on device</Text>
               </Pressable>
-              <Pressable
-                style={s.plusRow}
-                onPress={() => { setPlusMenuOpen(false); notConnected('Voice input'); }}
-              >
+              <Pressable style={s.plusRow} onPress={startVoice}>
                 <Text style={s.plusRowText}>Voice input</Text>
-                <Text style={s.plusRowHint}>Not connected yet</Text>
+                <Text style={s.plusRowHint}>Record, transcribe, review, then send</Text>
               </Pressable>
             </View>
           )}
@@ -703,6 +970,51 @@ export default function App() {
               <Pressable style={s.retryBtn} onPress={retryPalmy} accessibilityLabel="Retry Palmy reply">
                 <Text style={s.retryBtnText}>Retry</Text>
               </Pressable>
+            </View>
+          )}
+
+          {!!attachment && (
+            <View style={s.attachPreview}>
+              {attachment.kind === 'photo' ? (
+                <Image source={{ uri: attachment.uri }} style={s.attachPreviewThumb} />
+              ) : (
+                <View style={s.attachPreviewThumb}><Text style={s.attachFileIcon}>▤</Text></View>
+              )}
+              <View style={{ flex: 1 }}>
+                <Text style={s.attachPreviewName} numberOfLines={1}>{attachment.name}</Text>
+                <Text style={s.attachPreviewHint}>
+                  {formatSize(attachment.size)}
+                  {mode === 'Palmy' && READABLE_MIME.test(attachment.mimeType) && (!attachment.size || attachment.size <= MAX_UPLOAD_BYTES)
+                    ? ' · will be sent to Palmy with your message'
+                    : ' · saved on this iPhone only, not uploaded'}
+                </Text>
+              </View>
+              <Pressable
+                style={s.threadDelete}
+                onPress={() => setAttachment(null)}
+                accessibilityLabel="Remove attachment"
+              >
+                <Text style={s.threadDeleteText}>✕</Text>
+              </Pressable>
+            </View>
+          )}
+          {(recording || transcribing || !!voiceNote) && (
+            <View style={s.voiceBar}>
+              <Text style={[s.voiceText, { flex: 1 }]}>
+                {recording
+                  ? `● Recording… ${recordSecs}s — tap the mic to stop and transcribe`
+                  : voiceNote}
+              </Text>
+              {recording && (
+                <Pressable onPress={() => stopVoice(true)} accessibilityLabel="Cancel voice recording">
+                  <Text style={s.voiceCancel}>Cancel</Text>
+                </Pressable>
+              )}
+              {!recording && !transcribing && (
+                <Pressable onPress={() => setVoiceNote(null)} accessibilityLabel="Dismiss voice note">
+                  <Text style={s.threadDeleteText}>✕</Text>
+                </Pressable>
+              )}
             </View>
           )}
 
@@ -725,9 +1037,10 @@ export default function App() {
                 multiline
               />
               <Pressable
-                style={s.composerBtn}
-                onPress={() => notConnected('Voice input')}
-                accessibilityLabel="Voice input, not connected yet"
+                style={[s.composerBtn, recording && s.micRecording]}
+                onPress={() => (recording ? stopVoice(false) : startVoice())}
+                disabled={transcribing}
+                accessibilityLabel={recording ? 'Stop recording and transcribe' : 'Voice input'}
               >
                 <MicIcon />
               </Pressable>
@@ -897,9 +1210,13 @@ export default function App() {
               <Text style={s.secondaryBtnText}>Save reply server</Text>
             </Pressable>
             <Text style={s.sub}>
-              WhatsApp (approved route), ChatGPT (OpenAI API access/credits), and Grok
-              (xAI API access via the secure page) stay not connected until those are
-              connected on the server — the app does not fake them.
+              WhatsApp mode sends to you on WhatsApp through the approved Palmy Agent
+              route on this server (asks before every send; text only). Voice input
+              records on this iPhone and transcribes on this server. Photo/file attach
+              sends readable files (photos, PDF, text up to 8 MB) to Palmy with your
+              message; other files stay on this iPhone only and say so. ChatGPT
+              (OpenAI API access/credits) and Grok (xAI API access via the secure
+              page) stay not connected — the app does not fake them.
             </Text>
           </View>
           <Text style={s.label}>Name</Text>
@@ -1145,6 +1462,28 @@ const s = StyleSheet.create({
   sendBtnOff: { backgroundColor: '#4a4a4a' },
   sendIcon: { color: '#0d0d0d', fontSize: 19, fontWeight: '800', lineHeight: 22 },
   sendIconOff: { color: '#9a9a9a' },
+  attachThumb: { width: 200, height: 150, borderRadius: 14, marginBottom: 8, backgroundColor: '#212121' },
+  attachLabel: { color: MUTED, fontSize: 13, marginBottom: 4 },
+  attachPreview: {
+    flexDirection: 'row', alignItems: 'center', gap: 10,
+    marginHorizontal: 16, marginBottom: 8, backgroundColor: '#212121',
+    borderWidth: 1, borderColor: RAISED, borderRadius: 16, padding: 10,
+  },
+  attachPreviewThumb: {
+    width: 44, height: 44, borderRadius: 10, backgroundColor: RAISED,
+    alignItems: 'center', justifyContent: 'center',
+  },
+  attachFileIcon: { color: MUTED, fontSize: 20 },
+  attachPreviewName: { color: TEXT, fontSize: 14, fontWeight: '600' },
+  attachPreviewHint: { color: FAINT, fontSize: 12, marginTop: 2 },
+  voiceBar: {
+    flexDirection: 'row', alignItems: 'center', gap: 10,
+    marginHorizontal: 16, marginBottom: 8, backgroundColor: '#212121',
+    borderWidth: 1, borderColor: RAISED, borderRadius: 16, padding: 12,
+  },
+  voiceText: { color: MUTED, fontSize: 14, lineHeight: 19 },
+  voiceCancel: { color: '#f87171', fontSize: 14, fontWeight: '700' },
+  micRecording: { backgroundColor: '#7f1d1d' },
   typingRow: {
     flexDirection: 'row', alignItems: 'center', gap: 8,
     paddingHorizontal: 18, paddingVertical: 8,

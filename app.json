@@ -32,6 +32,18 @@
         {
           "faceIDPermission": "Allow Palmy Agent to use Face ID to unlock the app."
         }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow Palmy Agent to attach photos you pick."
+        }
+      ],
+      [
+        "expo-audio",
+        {
+          "microphonePermission": "Allow Palmy Agent to record voice input for transcription."
+        }
       ]
     ],
     "scheme": "palmy-agent"
