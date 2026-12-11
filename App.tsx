@@ -37,14 +37,16 @@ import {
   signOutGitHub,
   startGitHubDeviceFlow,
 } from './lib/auth';
+import { derivedServerOrigin, fetchPalmyReply } from './lib/palmy';
 
 // Palmy Agent — clean dark chat design in the style of the ChatGPT mobile
 // app (near-black background, minimal top bar, history drawer, pill
 // composer). Palmy Agent branding only: no ChatGPT/OpenAI logos, and this
 // app does not claim to be ChatGPT. GitHub sign-in (OAuth device flow,
 // saved in secure storage) and Face ID unlock are live in lib/auth.ts.
-// Live WhatsApp/ChatGPT/Grok/Outlook/TestFlight actions are not connected
-// yet and say so honestly.
+// Palmy mode replies are live through the server-side proxy in
+// server/palmy-proxy.js (no API key in the app). WhatsApp/ChatGPT/Grok/
+// Outlook/TestFlight are not connected yet and say so honestly.
 
 const MODES = ['Palmy', 'WhatsApp', 'ChatGPT', 'Grok'];
 const TABS: { tab: Tab; hint: string }[] = [
@@ -99,6 +101,10 @@ export default function App() {
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const [palmyTyping, setPalmyTyping] = useState(false);
+  const [palmyError, setPalmyError] = useState<string | null>(null);
+  const [palmyEndpoint, setPalmyEndpoint] = useState('');
+  const failedPalmy = useRef<{ body: string; conversationId: string } | null>(null);
   const listRef = useRef<FlatList<Msg>>(null);
 
   // GitHub sign-in (saved in secure storage, restored on launch)
@@ -271,7 +277,7 @@ export default function App() {
       setLocked(false);
       return;
     }
-    const support = faceSupport ?? (await faceUnlockSupport());
+    const support = await faceUnlockSupport();
     setFaceSupport(support);
     if (!support.available) {
       Alert.alert(`${support.label} not available`, support.reason ?? 'Face ID is not available here.');
@@ -286,7 +292,9 @@ export default function App() {
     setFaceEnabled(true);
     Alert.alert(
       'Face ID unlock on',
-      'Palmy Agent will ask for Face ID when you open it or come back to it. Your saved GitHub sign-in stays behind the lock.',
+      result.usedPasscodeFallback
+        ? 'Palmy Agent will ask for Face ID when you open it or come back to it. In Expo Go iOS may also offer your iPhone passcode if Face ID is blocked for Expo Go — that is labelled, not faked. Your saved GitHub sign-in stays behind the lock.'
+        : 'Palmy Agent will ask for Face ID when you open it or come back to it. Your saved GitHub sign-in stays behind the lock.',
     );
   }
 
@@ -299,6 +307,7 @@ export default function App() {
       if (r.key === 'approval') setApproval(r.value);
       if (r.key === 'mode') setMode(r.value);
       if (r.key === 'conversationId') setConversationId(r.value);
+      if (r.key === 'palmyEndpoint') setPalmyEndpoint(r.value);
     });
   }, [success, setName, setApproval, setMode, setConversationId]);
 
@@ -350,6 +359,8 @@ export default function App() {
     setDrawerOpen(false);
     setModeMenuOpen(false);
     setPlusMenuOpen(false);
+    setPalmyError(null);
+    failedPalmy.current = null;
   }
 
   function openThread(thread: Thread) {
@@ -377,22 +388,70 @@ export default function App() {
     ]);
   }
 
+  const NOT_CONNECTED_REASON: Record<string, string> = {
+    WhatsApp: 'WhatsApp is not connected yet — it is waiting on an approved WhatsApp route. Your message was saved locally only — nothing was sent.',
+    ChatGPT: 'ChatGPT is not connected yet — it needs OpenAI API access/credits connected on the server. Your message was saved locally only — nothing was sent.',
+    Grok: 'Grok is not connected yet — it needs xAI API access added through the secure page. Your message was saved locally only — nothing was sent.',
+  };
+
+  async function requestPalmyReply(body: string, threadId: string) {
+    setPalmyTyping(true);
+    setPalmyError(null);
+    try {
+      const history = msgs
+        .filter((m) => m.mode === 'Palmy' && m.conversationId === threadId)
+        .slice(-11)
+        .map((m) => ({
+          role: m.role === 'assistant' ? ('assistant' as const) : ('user' as const),
+          content: m.body,
+        }));
+      // On Retry the user message is already the last saved one.
+      const last = history[history.length - 1];
+      if (!last || last.role !== 'user' || last.content !== body) {
+        history.push({ role: 'user', content: body });
+      }
+      const reply = await fetchPalmyReply(history, palmyEndpoint);
+      await db.insert(messages).values({
+        mode: 'Palmy', conversationId: threadId, role: 'assistant', body: reply, createdAt: Date.now(),
+      });
+      failedPalmy.current = null;
+    } catch (e) {
+      failedPalmy.current = { body, conversationId: threadId };
+      setPalmyError(e instanceof Error ? e.message : 'Palmy could not reply. Tap Retry.');
+    } finally {
+      setPalmyTyping(false);
+      await load();
+      requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: true }));
+    }
+  }
+
   async function send(text?: string) {
     const body = (text ?? input).trim();
-    if (!body) return;
+    if (!body || palmyTyping) return;
     setInput('');
     setPlusMenuOpen(false);
     await db.insert(messages).values({
       mode, conversationId, role: 'user', body, createdAt: Date.now(),
     });
-    const reply = mode === 'Palmy'
-      ? 'Saved on this iPhone in SQLite. Live Palmy replies are not connected in this Expo build yet — no message was sent anywhere.'
-      : `${mode} is not connected yet in this app. Your message was saved locally only — nothing was sent.`;
+    await load();
+    requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: true }));
+    if (mode === 'Palmy') {
+      await requestPalmyReply(body, conversationId);
+      return;
+    }
+    const reply = NOT_CONNECTED_REASON[mode]
+      ?? `${mode} is not connected yet in this app. Your message was saved locally only — nothing was sent.`;
     await db.insert(messages).values({
       mode, conversationId, role: 'assistant', body: reply, createdAt: Date.now(),
     });
     await load();
     requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: true }));
+  }
+
+  async function retryPalmy() {
+    const failed = failedPalmy.current;
+    if (!failed || palmyTyping) return;
+    await requestPalmyReply(failed.body, failed.conversationId);
   }
 
   async function saveDraft() {
@@ -482,7 +541,7 @@ export default function App() {
     );
   }
 
-  const canSend = input.trim().length > 0;
+  const canSend = input.trim().length > 0 && !palmyTyping;
 
   if (!authReady) {
     return (
@@ -561,7 +620,7 @@ export default function App() {
               <View style={{ flex: 1 }}>
                 <Text style={s.modeRowTitle}>{m === 'Palmy' ? 'Palmy Agent' : m}</Text>
                 <Text style={s.modeRowHint}>
-                  {m === 'Palmy' ? 'Saved on this iPhone' : 'Not connected yet — saved locally only'}
+                  {m === 'Palmy' ? 'Live replies · saved on this iPhone' : 'Not connected yet — saved locally only'}
                 </Text>
               </View>
               {mode === m && <Text style={s.check}>✓</Text>}
@@ -584,7 +643,7 @@ export default function App() {
               </View>
               <Text style={s.emptyNote}>
                 {mode === 'Palmy'
-                  ? 'Messages save on this iPhone in SQLite. Live replies are not connected yet.'
+                  ? 'Palmy replies are live through the server. Messages save on this iPhone in SQLite.'
                   : `${mode} is not connected yet — messages save locally only.`}
               </Text>
             </View>
@@ -628,6 +687,21 @@ export default function App() {
               >
                 <Text style={s.plusRowText}>Voice input</Text>
                 <Text style={s.plusRowHint}>Not connected yet</Text>
+              </Pressable>
+            </View>
+          )}
+
+          {palmyTyping && mode === 'Palmy' && (
+            <View style={s.typingRow}>
+              <ActivityIndicator color="#b4b4b4" size="small" />
+              <Text style={s.typingText}>Palmy is typing…</Text>
+            </View>
+          )}
+          {!!palmyError && mode === 'Palmy' && !palmyTyping && (
+            <View style={s.errorRow}>
+              <Text style={s.errorText}>{palmyError}</Text>
+              <Pressable style={s.retryBtn} onPress={retryPalmy} accessibilityLabel="Retry Palmy reply">
+                <Text style={s.retryBtnText}>Retry</Text>
               </Pressable>
             </View>
           )}
@@ -780,10 +854,52 @@ export default function App() {
                   ? 'On. Palmy Agent locks when you leave it and asks for Face ID when you come back. If Face ID is cancelled, the app stays locked with a retry button.'
                   : 'Off. Turn it on and Palmy Agent asks for Face ID when you open it or come back to it.'}
             </Text>
+            {!!faceSupport && <Text style={s.sub}>{faceSupport.detail}</Text>}
+            <Text style={s.sub}>
+              In Expo Go, if iOS blocks Face ID-only unlock for Expo Go, iOS tries Face ID
+              first and may offer your iPhone passcode instead — labelled honestly, never
+              faked as Face ID. A standalone build uses Face ID only.
+            </Text>
             <Text style={s.sub}>
               Honest note: this is Face ID unlock for this app, not a true WebAuthn passkey.
               True passkeys need a development/production build with native entitlements —
               Expo Go cannot do them, so this app does not fake one.
+            </Text>
+          </View>
+          <View style={s.card}>
+            <Text style={s.cardTitle}>Palmy live replies</Text>
+            <Text style={s.sub}>
+              Live through the server-side reply proxy — no API key in this app.
+              {derivedServerOrigin()
+                ? ` Auto-derived server: ${derivedServerOrigin()}`
+                : ' No dev-server origin found (production build) — set a reply server below.'}
+            </Text>
+            <Text style={s.label}>Reply server override (optional)</Text>
+            <TextInput
+              style={s.field}
+              value={palmyEndpoint}
+              onChangeText={setPalmyEndpoint}
+              placeholder="Leave blank to use the Expo tunnel server"
+              placeholderTextColor="#8e8e8e"
+              autoCapitalize="none"
+              autoCorrect={false}
+              keyboardType="url"
+            />
+            <Pressable
+              style={s.secondaryBtn}
+              onPress={async () => {
+                await saveSetting('palmyEndpoint', palmyEndpoint.trim());
+                Alert.alert('Saved', palmyEndpoint.trim()
+                  ? 'Palmy replies will use that reply server.'
+                  : 'Palmy replies will use the auto-derived Expo tunnel server.');
+              }}
+            >
+              <Text style={s.secondaryBtnText}>Save reply server</Text>
+            </Pressable>
+            <Text style={s.sub}>
+              WhatsApp (approved route), ChatGPT (OpenAI API access/credits), and Grok
+              (xAI API access via the secure page) stay not connected until those are
+              connected on the server — the app does not fake them.
             </Text>
           </View>
           <Text style={s.label}>Name</Text>
@@ -1029,6 +1145,21 @@ const s = StyleSheet.create({
   sendBtnOff: { backgroundColor: '#4a4a4a' },
   sendIcon: { color: '#0d0d0d', fontSize: 19, fontWeight: '800', lineHeight: 22 },
   sendIconOff: { color: '#9a9a9a' },
+  typingRow: {
+    flexDirection: 'row', alignItems: 'center', gap: 8,
+    paddingHorizontal: 18, paddingVertical: 8,
+  },
+  typingText: { color: MUTED, fontSize: 15 },
+  errorRow: {
+    marginHorizontal: 16, marginBottom: 8, backgroundColor: '#2a1a1a',
+    borderWidth: 1, borderColor: '#5b2b2b', borderRadius: 16, padding: 12, gap: 8,
+  },
+  errorText: { color: '#fca5a5', fontSize: 14, lineHeight: 20 },
+  retryBtn: {
+    alignSelf: 'flex-start', backgroundColor: '#ffffff', borderRadius: 999,
+    paddingHorizontal: 16, paddingVertical: 8,
+  },
+  retryBtnText: { color: '#0d0d0d', fontSize: 14, fontWeight: '700' },
   plusMenu: {
     marginHorizontal: 16, marginBottom: 8, backgroundColor: '#212121',
     borderRadius: 18, borderWidth: 1, borderColor: RAISED, padding: 6,

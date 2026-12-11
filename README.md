@@ -20,7 +20,11 @@ Screens: Chat (Palmy / WhatsApp / ChatGPT / Grok modes), Coding, Outlook, GitHub
 ## GitHub sign-in + Face ID unlock
 - **Sign in with GitHub** (GitHub screen, Settings, or the drawer Account row) uses GitHub's OAuth **device flow** with the public Client ID — no client secret in the app, and never paste a code/password/token into chat. The app shows a code, opens `github.com/login/device`, Ji approves there, and the app finishes by itself and shows his GitHub username/avatar.
 - The sign-in is **saved in secure storage** (`expo-secure-store`, iOS Keychain), so closing and reopening the app keeps Ji signed in. On launch the saved token is re-checked with GitHub; an expired/revoked sign-in is cleared with a re-sign-in prompt. **Sign out** removes it from the iPhone. Tokens are never logged or committed.
-- **Face ID unlock** (Settings toggle, `expo-local-authentication`): when on, the app locks when Ji leaves it and asks for Face ID on open/return; cancelling leaves it locked with a retry button — no fake success. Turning it off also requires Face ID. This is a passkey-*style* face unlock for this app, **not a true WebAuthn passkey**: true passkeys need a development/production build with native entitlements and cannot run in Expo Go.
+- **Face ID unlock** (Settings toggle, `expo-local-authentication`): when on, the app locks when Ji leaves it and asks for Face ID on open/return; cancelling leaves it locked with a retry button — no fake success, and failures show the real iOS error code in plain words. Turning it off also requires Face ID. Expo Go fix: biometrics-only auth is blocked in Expo Go when the host app lacks Palmy Agent's Face ID usage description (`missing_usage_description`), so only then does the app retry with iOS trying Face ID first and offering the iPhone passcode as a labelled fallback. Settings shows the hardware/enrolled/types check. This is a passkey-*style* face unlock for this app, **not a true WebAuthn passkey**: true passkeys need a development/production build with native entitlements and cannot run in Expo Go.
+
+## Live Palmy replies
+- **Palmy mode is live**: the app POSTs the chat (last 12 messages) to `/api/palmy/chat` on the same tunnel/dev-server origin Expo Go loaded the bundle from (auto-derived; override in Settings → Palmy live replies → Reply server). `server/palmy-proxy.js` runs only on the computer hosting `npx expo start` (Metro middleware in `metro.config.js`) and reuses the server-side Palmy Agent Gemini helper/credential there — **no API key or secret is in the app or this repo**. Typing state shows while waiting; user + assistant messages save to SQLite; failures show the real error with a Retry button (no fake reply). Treat the tunnel/QR link as private: anyone with it could call the reply endpoint.
+- **WhatsApp / ChatGPT / Grok stay honestly not connected**: WhatsApp needs an approved WhatsApp route, ChatGPT needs OpenAI API access/credits, Grok needs xAI API access via the secure page. Those modes save locally only and say why.
 Chat messages (grouped into threads for the history drawer), coding drafts, and settings persist on-device in SQLite (`expo-sqlite`) through Drizzle ORM. Messages saved before threads existed keep a legacy thread via migration `0001_add-conversation-id.sql`.
 
 ## Stack
@@ -41,9 +45,9 @@ The earlier SwiftUI source/zip and GitHub repo https://github.com/iimel3952-sket
    - If Wi-Fi blocks it: `npx expo start --tunnel`
 5. Test persistence: send a chat message, save a coding draft, change Settings, close/reopen — data stays (SQLite).
 
-Expo Go note: `expo-sqlite`, Drizzle, Zustand, `expo-secure-store`, and `expo-local-authentication` (Face ID) work in Expo Go. GitHub sign-in is live; live WhatsApp/ChatGPT/Grok/Outlook/TestFlight actions are **not connected yet** — buttons say so honestly. No secrets/API keys/passwords are in the app code; the GitHub token lives only in secure storage on the iPhone. Sends/writes/invites/uploads require Ji approval before they ever run.
+Expo Go note: `expo-sqlite`, Drizzle, Zustand, `expo-secure-store`, and `expo-local-authentication` (Face ID) work in Expo Go. GitHub sign-in and Palmy live replies are live; WhatsApp/ChatGPT/Grok/Outlook/TestFlight actions are **not connected yet** — buttons say so honestly. No secrets/API keys/passwords are in the app code; the GitHub token lives only in secure storage on the iPhone. Sends/writes/invites/uploads require Ji approval before they ever run.
 
-Test sign-in on iPhone: open Palmy Agent in Expo Go → menu (top-left) → GitHub → **Sign in with GitHub** → approve the code at github.com/login/device → come back to the app. Close and reopen it: still signed in. Then Settings → turn on **Face ID unlock**, close/reopen: it asks for your face.
+Test on iPhone: open Palmy Agent in Expo Go → stay in **Palmy Agent** mode → send "hi" → "Palmy is typing…" then a live reply (saved in SQLite; close/reopen and it is still there). Menu (top-left) → GitHub: still signed in as before. Then Settings → turn on **Face ID unlock** → it should prompt for Face ID (in Expo Go iOS may offer the iPhone passcode fallback, labelled) → close/reopen: it asks again before showing the app.
 
 ## Project structure
 - `App.tsx` — screens/UI
@@ -52,7 +56,9 @@ Test sign-in on iPhone: open Palmy Agent in Expo Go → menu (top-left) → GitH
 - `drizzle/` — generated migrations (`migrations.js` + SQL), run on launch via `useMigrations`
 - `drizzle.config.ts`, `metro.config.js`, `babel.config.js` — Drizzle/Expo SQL migration setup
 - `store/useAppStore.ts` — pmndrs/zustand store (chat mode, UI, settings, and draft state)
-- `lib/auth.ts` — GitHub OAuth device-flow sign-in (saved in `expo-secure-store`) + Face ID unlock (`expo-local-authentication`)
+- `lib/auth.ts` — GitHub OAuth device-flow sign-in (saved in `expo-secure-store`) + Face ID unlock (`expo-local-authentication`, Expo Go fallback + real error codes)
+- `lib/palmy.ts` — live Palmy reply client (auto-derived tunnel origin + Settings endpoint override)
+- `server/palmy-proxy.js` — server-side reply proxy mounted by `metro.config.js`; reuses the server-side Gemini helper, no keys in repo
 - `eas.json` — EAS build profiles
 
 After changing `db/schema.ts`, regenerate migrations: `npm run db:generate`
@@ -60,6 +66,7 @@ After changing `db/schema.ts`, regenerate migrations: `npm run db:generate`
 ## Checks
 ```
 npm run typecheck
+npx expo export --platform ios
 npx expo-doctor
 ```
 
