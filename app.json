@@ -44,6 +44,22 @@
         {
           "microphonePermission": "Allow Palmy Agent to record voice input for transcription."
         }
+      ],
+      [
+        "expo-widgets",
+        {
+          "widgets": [
+            {
+              "name": "PalmyAgentWidget",
+              "displayName": "Palmy Agent",
+              "description": "Quick actions for Palmy, WhatsApp, ChatGPT, Grok and GitHub, plus your last chat.",
+              "ios": {
+                "supportedFamilies": ["systemSmall", "systemMedium", "systemLarge"],
+                "initialLayout": "widgets/PalmyAgentWidget.tsx"
+              }
+            }
+          ]
+        }
       ]
     ],
     "scheme": "palmy-agent"

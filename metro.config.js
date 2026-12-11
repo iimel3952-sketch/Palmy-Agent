@@ -1,14 +1,13 @@
 const { getDefaultConfig } = require('expo/metro-config');
-const { palmyProxyMiddleware } = require('./server/palmy-proxy');
+const { backendProxyMiddleware } = require('./server/backend-proxy');
 
 const config = getDefaultConfig(__dirname);
 config.resolver.sourceExts.push('sql');
 
-// Live Palmy replies: serve POST /api/palmy/chat from this dev server (the
-// tunnel origin Expo Go already talks to) via the server-side proxy. The
-// Gemini credential stays on this computer — never in the app or repo.
+// Real backend lives in backend/ (Fastify). Metro only forwards /api/*
+// from the Expo tunnel origin to that backend on this computer.
 const enhanceMiddleware = config.server.enhanceMiddleware;
 config.server.enhanceMiddleware = (middleware, server) =>
-  palmyProxyMiddleware(enhanceMiddleware ? enhanceMiddleware(middleware, server) : middleware);
+  backendProxyMiddleware(enhanceMiddleware ? enhanceMiddleware(middleware, server) : middleware);
 
 module.exports = config;
