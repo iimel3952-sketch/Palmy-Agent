@@ -1,0 +1,1 @@
+ALTER TABLE `messages` ADD `conversation_id` text DEFAULT 'legacy' NOT NULL;
