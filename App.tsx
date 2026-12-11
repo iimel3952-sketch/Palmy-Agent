@@ -2,11 +2,14 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   Alert,
+  Animated,
   AppState,
   FlatList,
   Image,
+  Keyboard,
   KeyboardAvoidingView,
   Linking,
+  PanResponder,
   Platform,
   Pressable,
   ScrollView,
@@ -15,6 +18,7 @@ import {
   Switch,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
@@ -24,15 +28,19 @@ import { desc, eq } from 'drizzle-orm';
 import { db } from './db/client';
 import { codingDrafts, messages, settings } from './db/schema';
 import migrations from './drizzle/migrations';
-import { useAppStore, Tab } from './store/useAppStore';
+import { useAppStore, PluginSection } from './store/useAppStore';
 import {
   authenticateWithFace,
   DeviceCode,
+  faceUnlockStatusLabel,
   faceUnlockSupport,
+  FaceUnlockMethod,
   FaceUnlockSupport,
   GITHUB_DEVICE_URL,
   GitHubProfile,
-  loadFaceUnlockEnabled,
+  isExpoGo,
+  loadFaceUnlockState,
+  loadSavedGitHubToken,
   pollGitHubDeviceFlow,
   restoreGitHubSignIn,
   saveFaceUnlockEnabled,
@@ -44,7 +52,13 @@ import {
   checkBackendHealth,
   derivedServerOrigin,
   fetchGeminiReply,
+  fetchGrokReply,
+  fetchOutlookRecent,
+  fetchOutlookStatus,
   fetchPalmyReply,
+  OutlookMessage,
+  OutlookStatus,
+  prepareOutlookEmail,
   sendWhatsAppMessage,
   transcribeVoice,
 } from './lib/palmy';
@@ -68,48 +82,77 @@ import {
 } from 'expo-audio';
 import { File } from 'expo-file-system';
 
-// Palmy Agent — clean dark chat design in the style of the ChatGPT mobile
-// app (near-black background, minimal top bar, history drawer, pill
-// composer). Palmy Agent branding only: no ChatGPT/OpenAI logos, and this
-// app does not claim to be ChatGPT. GitHub sign-in (OAuth device flow,
+// Palmy Agent — ChatGPT + Gemini together: ChatGPT-style near-black home,
+// minimal top bar, history drawer, gray user bubbles and pill composer,
+// blended with Gemini-style gradient sparkle accent, suggestion cards,
+// rounded drawer rows and grouped rounded Settings cards. Palmy branding
+// only: no ChatGPT/OpenAI/Google logos, and this app does not claim to be
+// ChatGPT or Gemini. GitHub sign-in (OAuth device flow,
 // saved in secure storage) and Face ID unlock are live in lib/auth.ts.
-// Palmy and Gemini mode replies are live through the real backend in backend/
+// Palmy, Gemini, and Grok mode replies are live through the real backend in backend/
 // (Fastify + TypeScript; Metro only forwards /api/* to it in Expo Go dev).
 // No API key in the app. Photo/file attach and
 // voice input are real (pickers + recorder in Expo Go; voice transcribed
 // server-side). WhatsApp mode sends through the approved Palmy Agent
 // WhatsApp route on the server, after Ji confirms. Gemini mode uses the
 // same server-side Gemini credential/model — no API key in the app.
-// ChatGPT/Grok/Outlook/
-// TestFlight are not connected yet and say so honestly. Settings is a clean
+// Grok mode uses xAI server-side (XAI_API_KEY in the server environment
+// only); until Ji adds that key it honestly says not connected.
+// Main UI is Chat / Plugin / Settings only — no Screens list (Ji,
+// 2026-12-10). Coding, Outlook, GitHub, and TestFlight live inside the
+// Plugin page. Like ChatGPT apps/plugins, Plugin is in the composer
+// + menu (and the drawer Apps row) — NOT in Settings (Ji correction).
+// Outlook connects through the backend/Python agent using Wally's
+// connected Outlook route, gated by Ji's saved GitHub sign-in; sends are
+// prepare-only until Ji approves through Wally. ChatGPT/TestFlight are
+// not connected yet and say so honestly. Settings is a clean
 // dark grouped list (profile header, search, icon rows, chevrons, toggles,
 // rounded group cards) in the style of modern mobile chat settings, with
 // Palmy branding only — every row works or says honestly it is not connected.
+// Composer/keyboard fix (Ji's photos, 2026-12-10): the composer is ONE row
+// (+ left, Ask Palmy/WhatsApp center, mic + voice/send right) at normal pill
+// height, growing only with multiline text to a cap — never a tall empty
+// oval with stacked buttons. Opening the drawer dismisses the keyboard, the
+// drawer sits outside the KeyboardAvoidingView, and its footer/profile/
+// settings stay visible (it also lifts above the keyboard while searching).
+// Drawer swipe fix (Ji's video, 2026-12-10: "I can't scroll to the right
+// in the app" — drawer stuck open): a PanResponder on the root view claims
+// only horizontal-dominant moves, so vertical scrolling in the drawer/chat
+// and taps on rows still work. Drawer open: swipe left OR right (over
+// Library/Images/Scheduled/Students/Notebooks/history, or the dimmed chat)
+// closes it and returns to chat; tapping the dimmed chat also closes.
+// Drawer closed: swipe right from the left edge opens it. The drawer
+// follows the finger and snaps open/closed on release.
+// Cool mic + voice buttons (Ji's photo, 2026-12-10: "Make these buttons
+// better and cool"): the mic is a sleek dark glass pill with a gradient
+// sparkle accent and a clear mic icon; while recording it shows a red
+// pulsing dot + timer. The voice/send button is a blue→purple→pink
+// gradient circle with glow/shadow and a white mic (empty composer) or
+// send arrow (text/attachment). Both shrink on press. Composer stays one
+// normal-height pill row; + menu/Plugin, drawer swipe, keyboard, modes,
+// attach, voice queue, Face ID, GitHub, widget, support, Python/Fastify
+// are unchanged.
 
 const MODES = ['Palmy', 'WhatsApp', 'ChatGPT', 'Grok', 'Gemini'];
-type LiveMode = 'Palmy' | 'Gemini';
+type LiveMode = 'Palmy' | 'Gemini' | 'Grok';
 const MODE_HINTS: Record<string, string> = {
   Palmy: 'Live replies · attach + voice work',
   WhatsApp: 'Live via Palmy Agent WhatsApp — asks before sending',
   ChatGPT: 'Not connected yet — saved locally only',
-  Grok: 'Not connected yet — saved locally only',
+  Grok: 'Live Grok replies once XAI_API_KEY is set on the server · PNG/JPEG + text attach',
   Gemini: 'Live Gemini replies · attach + voice work',
 };
 const GITHUB_REPO_URL = 'https://github.com/iimel3952-sketch/Palmy-Agent';
-const TABS: { tab: Tab; hint: string }[] = [
-  { tab: 'Chat', hint: 'Palmy / WhatsApp / ChatGPT / Grok / Gemini' },
-  { tab: 'Coding', hint: 'Coding drafts, saved on device' },
-  { tab: 'Outlook', hint: 'Not connected yet' },
-  { tab: 'GitHub', hint: 'Sign in with GitHub' },
-  { tab: 'TestFlight', hint: 'Not on TestFlight yet' },
-  { tab: 'Settings', hint: 'Saved on device' },
-];
 const SUGGESTIONS = [
-  'Build a website for me',
-  'What can you do?',
-  'Plan a truck video',
-  'Check my Outlook',
+  { icon: '✦', title: 'Build a website for me', hint: 'Start a new build' },
+  { icon: '◎', title: 'What can you do?', hint: 'See Palmy Agent features' },
+  { icon: '▶', title: 'Plan a truck video', hint: 'Ideas, script, and shots' },
+  { icon: '✉', title: 'Check my Outlook', hint: 'Plugin → Outlook' },
 ];
+const MODE_ACCENTS: Record<string, string> = {
+  Palmy: '#8ab4f8', WhatsApp: '#25d366', ChatGPT: '#ececec',
+  Grok: '#f5f5f5', Gemini: '#c58af9',
+};
 
 type Msg = typeof messages.$inferSelect;
 type Attachment = {
@@ -122,6 +165,8 @@ type Attachment = {
 const MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
 const READABLE_MIME =
   /^(image\/(png|jpe?g|webp|gif|heic|heif)|application\/pdf|text\/plain)$/i;
+// Grok (xAI) attach: PNG/JPEG photos + text files only.
+const GROK_READABLE_MIME = /^(image\/(png|jpe?g)|text\/plain)$/i;
 function formatSize(bytes: number | null | undefined): string {
   if (!bytes) return '';
   if (bytes < 1024) return `${bytes} B`;
@@ -138,7 +183,8 @@ function guessMime(name: string, fallback: string): string {
   return map[ext] ?? fallback;
 }
 type Draft = typeof codingDrafts.$inferSelect;
-type Thread = { id: string; mode: string; title: string; updatedAt: number };
+type Thread = { id: string; mode: string; title: string; updatedAt: number; hasImage: boolean; hasAttachment: boolean };
+type DrawerFilter = 'All' | 'Library' | 'Images' | 'Scheduled' | 'Students' | 'Notebooks';
 
 function MenuIcon() {
   return (
@@ -150,20 +196,166 @@ function MenuIcon() {
   );
 }
 
-function MicIcon() {
+function MicIcon({ dark = false }: { dark?: boolean }) {
   return (
     <View style={s.micWrap}>
-      <View style={s.micBody} />
-      <View style={s.micArc} />
-      <View style={s.micStem} />
+      <View style={[s.micBody, dark && s.micDark]} />
+      <View style={[s.micArc, dark && s.micArcDark]} />
+      <View style={[s.micStem, dark && s.micDark]} />
     </View>
   );
+}
+
+// Gemini-style gradient sparkle, drawn with layered Palmy sparkles
+// (blue → purple → pink) so no extra gradient dependency is needed.
+function SparkleMark({ size = 34 }: { size?: number }) {
+  return (
+    <View style={{ width: size, height: size }} accessibilityLabel="Palmy Agent sparkle">
+      <Text style={[s.sparkleLayer, { fontSize: size, color: '#4796e3', left: -size * 0.08 }]}>✦</Text>
+      <Text style={[s.sparkleLayer, { fontSize: size, color: '#9177c7', left: 0 }]}>✦</Text>
+      <Text style={[s.sparkleLayer, { fontSize: size, color: '#d96570', left: size * 0.08, opacity: 0.85 }]}>✦</Text>
+    </View>
+  );
+}
+
+function formatRecordTime(secs: number): string {
+  const m = Math.floor(secs / 60);
+  const r = secs % 60;
+  return `${m}:${String(r).padStart(2, '0')}`;
+}
+
+// Shared press-shrink animation for the cool composer buttons.
+function usePressScale() {
+  const scale = useRef(new Animated.Value(1)).current;
+  const pressIn = useCallback(() => {
+    Animated.spring(scale, { toValue: 0.9, useNativeDriver: true, speed: 40, bounciness: 6 }).start();
+  }, [scale]);
+  const pressOut = useCallback(() => {
+    Animated.spring(scale, { toValue: 1, useNativeDriver: true, speed: 30, bounciness: 8 }).start();
+  }, [scale]);
+  return { scale, pressIn, pressOut };
+}
+
+// Sleek dark glass mic pill: gradient sparkle accent + clear mic icon.
+// Recording: red pulsing dot + live timer inside the pill.
+function CoolMicButton({
+  recording, recordSecs, disabled, onPress,
+}: {
+  recording: boolean; recordSecs: number; disabled: boolean; onPress: () => void;
+}) {
+  const { scale, pressIn, pressOut } = usePressScale();
+  const pulse = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    if (!recording) { pulse.setValue(0); return; }
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(pulse, { toValue: 1, duration: 650, useNativeDriver: true }),
+        Animated.timing(pulse, { toValue: 0, duration: 650, useNativeDriver: true }),
+      ]),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [recording, pulse]);
+  return (
+    <Pressable
+      onPress={onPress}
+      onPressIn={pressIn}
+      onPressOut={pressOut}
+      disabled={disabled}
+      hitSlop={4}
+      accessibilityRole="button"
+      accessibilityLabel={recording ? 'Stop recording and transcribe' : 'Voice input'}
+      accessibilityState={{ disabled }}
+    >
+      <Animated.View
+        style={[
+          s.micPill,
+          recording && s.micPillRecording,
+          disabled && s.coolBtnDisabled,
+          { transform: [{ scale }] },
+        ]}
+      >
+        <View style={s.micPillHighlight} pointerEvents="none" />
+        {recording ? (
+          <>
+            <View style={s.recordDotWrap}>
+              <Animated.View
+                style={[
+                  s.recordDotHalo,
+                  {
+                    opacity: pulse.interpolate({ inputRange: [0, 1], outputRange: [0.55, 0.05] }),
+                    transform: [{ scale: pulse.interpolate({ inputRange: [0, 1], outputRange: [1, 1.9] }) }],
+                  },
+                ]}
+              />
+              <View style={s.recordDot} />
+            </View>
+            <Text style={s.recordTimer}>{formatRecordTime(recordSecs)}</Text>
+            <MicIcon />
+          </>
+        ) : (
+          <>
+            <SparkleMark size={13} />
+            <MicIcon />
+          </>
+        )}
+      </Animated.View>
+    </Pressable>
+  );
+}
+
+// Blue→purple→pink gradient voice/send circle with glow. Layered offset
+// color discs (clipped to the circle) make the gradient with no extra
+// dependency. White mic when the composer is empty, white send arrow
+// when there is text or an attachment.
+function CoolVoiceSendButton({
+  hasContent, recording, disabled, onPress, accessibilityLabel,
+}: {
+  hasContent: boolean; recording: boolean; disabled: boolean;
+  onPress: () => void; accessibilityLabel: string;
+}) {
+  const { scale, pressIn, pressOut } = usePressScale();
+  return (
+    <Pressable
+      onPress={onPress}
+      onPressIn={pressIn}
+      onPressOut={pressOut}
+      disabled={disabled}
+      hitSlop={4}
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      accessibilityState={{ disabled }}
+    >
+      <Animated.View
+        style={[
+          s.voiceSendGlow,
+          recording && s.voiceSendRecording,
+          disabled && s.coolBtnDisabled,
+          { transform: [{ scale }] },
+        ]}
+      >
+        <View style={s.voiceSendCircle}>
+          <View style={s.voiceGradientPurple} pointerEvents="none" />
+          <View style={s.voiceGradientPink} pointerEvents="none" />
+          <View style={s.voiceGradientShine} pointerEvents="none" />
+          {hasContent ? <Text style={s.sendIcon}>↑</Text> : <MicIcon />}
+        </View>
+      </Animated.View>
+    </Pressable>
+  );
+}
+
+function threadGroup(updatedAt: number): string {
+  const startOfToday = new Date(); startOfToday.setHours(0, 0, 0, 0);
+  if (updatedAt >= startOfToday.getTime()) return 'Today';
+  if (updatedAt >= startOfToday.getTime() - 6 * 24 * 60 * 60 * 1000) return 'Previous 7 days';
+  return 'Older';
 }
 
 export default function App() {
   const { success, error } = useMigrations(db, migrations);
   const {
-    tab, setTab, drawerOpen, setDrawerOpen,
+    tab, setTab, pluginSection, setPluginSection, drawerOpen, setDrawerOpen,
     mode, setMode, conversationId, setConversationId,
     chatInput: input, setChatInput: setInput,
     draftTitle, setDraftTitle, draftBody, setDraftBody,
@@ -179,6 +371,126 @@ export default function App() {
   const [palmyEndpoint, setPalmyEndpoint] = useState('');
   // Settings screen: search text, which detail panel is expanded, and the
   // larger-text display option (persisted in SQLite settings).
+  const [drawerQuery, setDrawerQuery] = useState('');
+  const [drawerFilter, setDrawerFilter] = useState<DrawerFilter>('All');
+  const [drawerSearchOpen, setDrawerSearchOpen] = useState(false);
+  const [topMenuOpen, setTopMenuOpen] = useState(false);
+  // Plugin → Outlook (real status through backend/Python agent/Wally route)
+  const [outlookStatus, setOutlookStatus] = useState<OutlookStatus | null>(null);
+  const [outlookNote, setOutlookNote] = useState<string | null>(null);
+  const [outlookBusy, setOutlookBusy] = useState(false);
+  const [outlookRecent, setOutlookRecent] = useState<OutlookMessage[] | null>(null);
+  const [outlookTo, setOutlookTo] = useState('');
+  const [outlookSubject, setOutlookSubject] = useState('');
+  const [outlookBody, setOutlookBody] = useState('');
+  const [codingNote, setCodingNote] = useState<string | null>(null);
+  // Drawer position: 0 = closed (off-screen left), 1 = fully open.
+  // The drawer stays mounted (pointerEvents off while closed) so an
+  // edge swipe can drag it in from the first pixel.
+  const { width: windowWidth } = useWindowDimensions();
+  const drawerWidth = Math.min(360, windowWidth * 0.86);
+  const drawerProgress = useRef(new Animated.Value(0)).current;
+  const drawerProgressValue = useRef(0);
+  const drawerOpenRef = useRef(drawerOpen);
+  drawerOpenRef.current = drawerOpen;
+  const drawerGestureStartOpen = useRef(false);
+  useEffect(() => {
+    const id = drawerProgress.addListener(({ value }) => {
+      drawerProgressValue.current = value;
+    });
+    return () => drawerProgress.removeListener(id);
+  }, [drawerProgress]);
+  function animateDrawer(toValue: 0 | 1, onDone?: () => void) {
+    Animated.timing(drawerProgress, {
+      toValue, duration: 240, useNativeDriver: true,
+    }).start(({ finished }) => { if (finished) onDone?.(); });
+  }
+  // Opening the drawer always closes the keyboard first, so the drawer
+  // footer/profile/settings are never covered by it (Ji's photo).
+  function openDrawer() {
+    Keyboard.dismiss();
+    setModeMenuOpen(false);
+    setTopMenuOpen(false);
+    setPlusMenuOpen(false);
+    setDrawerSearchOpen(false);
+    setDrawerOpen(true);
+    animateDrawer(1);
+  }
+  function closeDrawer() {
+    if (!drawerOpenRef.current && drawerProgressValue.current === 0) return;
+    Keyboard.dismiss();
+    animateDrawer(0, () => setDrawerOpen(false));
+  }
+  // Horizontal drawer gestures. Capture-phase on the root view so the
+  // swipe works over drawer rows/history and the dimmed chat, but only
+  // horizontal-dominant moves are claimed: vertical drawer/chat scrolling
+  // and row taps are untouched. Open: swipe left or right closes (Ji
+  // swipes right to return to chat). Closed: rightward swipe starting at
+  // the left edge opens.
+  const drawerPanResponder = PanResponder.create({
+    onMoveShouldSetPanResponderCapture: (_evt, gesture) => {
+      if (locked) return false;
+      const horizontal =
+        Math.abs(gesture.dx) > 14 &&
+        Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.35;
+      if (!horizontal) return false;
+      if (drawerOpenRef.current) return true;
+      return gesture.x0 <= 32 && gesture.dx > 14;
+    },
+    onPanResponderGrant: () => {
+      drawerProgress.stopAnimation();
+      drawerGestureStartOpen.current = drawerOpenRef.current;
+      Keyboard.dismiss();
+      if (!drawerOpenRef.current) {
+        setModeMenuOpen(false);
+        setTopMenuOpen(false);
+        setPlusMenuOpen(false);
+        setDrawerSearchOpen(false);
+        setDrawerOpen(true);
+      }
+    },
+    onPanResponderMove: (_evt, gesture) => {
+      const next = drawerGestureStartOpen.current
+        ? 1 - Math.abs(gesture.dx) / drawerWidth
+        : gesture.dx / drawerWidth;
+      drawerProgress.setValue(Math.max(0, Math.min(1, next)));
+    },
+    onPanResponderRelease: (_evt, gesture) => {
+      const shouldOpen = drawerGestureStartOpen.current
+        ? !(Math.abs(gesture.dx) > 56 || Math.abs(gesture.vx) > 0.4)
+        : gesture.dx > 56 || gesture.vx > 0.4;
+      if (shouldOpen) {
+        setDrawerOpen(true);
+        animateDrawer(1);
+      } else {
+        animateDrawer(0, () => setDrawerOpen(false));
+      }
+    },
+    onPanResponderTerminate: () => {
+      const shouldOpen = drawerProgressValue.current > 0.5;
+      if (shouldOpen) {
+        setDrawerOpen(true);
+        animateDrawer(1);
+      } else {
+        animateDrawer(0, () => setDrawerOpen(false));
+      }
+    },
+    onPanResponderTerminationRequest: () => false,
+  });
+  // Live keyboard height: composer sits right above the keyboard (no extra
+  // home-indicator padding while it is up) and the drawer lifts above it.
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
+  useEffect(() => {
+    const show = Keyboard.addListener(
+      Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow',
+      (e) => setKeyboardHeight(e.endCoordinates.height),
+    );
+    const hide = Keyboard.addListener(
+      Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide',
+      () => setKeyboardHeight(0),
+    );
+    return () => { show.remove(); hide.remove(); };
+  }, []);
   const [settingsQuery, setSettingsQuery] = useState('');
   const [expandedSetting, setExpandedSetting] = useState<string | null>(null);
   const [largeText, setLargeText] = useState(false);
@@ -210,6 +522,7 @@ export default function App() {
 
   // Face ID unlock (passkey-style; true WebAuthn passkeys need a native build)
   const [faceEnabled, setFaceEnabled] = useState(false);
+  const [faceMethod, setFaceMethod] = useState<FaceUnlockMethod>(null);
   const [faceSupport, setFaceSupport] = useState<FaceUnlockSupport | null>(null);
   const [locked, setLocked] = useState(false);
   const [lockNote, setLockNote] = useState<string | null>(null);
@@ -223,6 +536,9 @@ export default function App() {
     authenticating.current = true;
     try {
       const result = await authenticateWithFace('Unlock Palmy Agent');
+      if (result.success || result.usedPasscodeFallback) {
+        setFaceMethod(result.usedPasscodeFallback ? 'passcode-fallback' : 'face-id');
+      }
       if (result.success) {
         setLocked(false);
         setLockNote(null);
@@ -239,11 +555,12 @@ export default function App() {
   // unlock is on, the app starts locked and prompts right away.
   useEffect(() => {
     (async () => {
-      const [restore, faceOn, support] = await Promise.all([
+      const [restore, faceState, support] = await Promise.all([
         restoreGitHubSignIn(),
-        loadFaceUnlockEnabled(),
+        loadFaceUnlockState(),
         faceUnlockSupport(),
       ]);
+      const faceOn = faceState.enabled;
       if (restore.status === 'signed-in') {
         setGithubProfile(restore.profile);
         setGithubNote(
@@ -256,6 +573,7 @@ export default function App() {
       }
       setFaceSupport(support);
       setFaceEnabled(faceOn);
+      setFaceMethod(faceState.method);
       setAuthReady(true);
       if (faceOn) {
         setLocked(true);
@@ -367,6 +685,7 @@ export default function App() {
       }
       await saveFaceUnlockEnabled(false);
       setFaceEnabled(false);
+      setFaceMethod(null);
       setLocked(false);
       return;
     }
@@ -381,12 +700,18 @@ export default function App() {
       Alert.alert('Not turned on', result.message ?? 'Face ID unlock was not turned on.');
       return;
     }
-    await saveFaceUnlockEnabled(true);
+    const method: FaceUnlockMethod = result.usedPasscodeFallback
+      ? 'passcode-fallback'
+      : 'face-id';
+    await saveFaceUnlockEnabled(true, method);
     setFaceEnabled(true);
+    setFaceMethod(method);
     Alert.alert(
-      'Face ID unlock on',
       result.usedPasscodeFallback
-        ? 'Palmy Agent will ask for Face ID when you open it or come back to it. In Expo Go iOS may also offer your iPhone passcode if Face ID is blocked for Expo Go — that is labelled, not faked. Your saved GitHub sign-in stays behind the lock.'
+        ? 'Face ID on — passcode fallback'
+        : 'Face ID on',
+      result.usedPasscodeFallback
+        ? 'That was your iPhone passcode for Expo Go, not Face ID. Expo Go does not carry Palmy Agent\'s Face ID usage description, so true Face ID needs an EAS development/production build. Until then Palmy Agent locks when you leave it and iOS asks for the passcode (labelled passcode fallback). Your saved GitHub sign-in stays behind the lock.'
         : 'Palmy Agent will ask for Face ID when you open it or come back to it. Your saved GitHub sign-in stays behind the lock.',
     );
   }
@@ -424,9 +749,13 @@ export default function App() {
           mode: m.mode,
           title: m.role === 'user' ? m.body : 'Saved chat',
           updatedAt: m.createdAt,
+          hasImage: m.attachmentKind === 'photo',
+          hasAttachment: !!m.attachmentName,
         });
       } else {
         existing.updatedAt = Math.max(existing.updatedAt, m.createdAt);
+        existing.hasImage = existing.hasImage || m.attachmentKind === 'photo';
+        existing.hasAttachment = existing.hasAttachment || !!m.attachmentName;
         if (existing.title === 'Saved chat' && m.role === 'user') existing.title = m.body;
       }
     }
@@ -438,11 +767,76 @@ export default function App() {
       .onConflictDoUpdate({ target: settings.key, set: { value } });
   }
 
-  const notConnected = (service: string) =>
-    Alert.alert(
-      'Not connected yet',
-      `${service} live actions are not connected in this Expo build. No secrets are stored in the app. Sends/writes/invites/uploads always need Ji approval.`,
-    );
+  // Plugin page is the one place for Coding / Outlook / GitHub /
+  // TestFlight. No Screens list anywhere in the drawer or main UI.
+  function openPlugin(section: PluginSection | null = null) {
+    Keyboard.dismiss();
+    setPluginSection(section);
+    setTab('Plugin');
+    closeDrawer();
+    setTopMenuOpen(false);
+    setPlusMenuOpen(false);
+    setModeMenuOpen(false);
+  }
+
+  async function checkOutlook() {
+    if (outlookBusy) return;
+    setOutlookBusy(true);
+    setOutlookNote(null);
+    try {
+      const token = await loadSavedGitHubToken();
+      const status = await fetchOutlookStatus(palmyEndpoint, token);
+      setOutlookStatus(status);
+      setOutlookNote(status.detail);
+    } catch (e) {
+      setOutlookStatus(null);
+      setOutlookNote(
+        e instanceof Error
+          ? e.message
+          : 'Outlook check failed. Nothing was read or sent.',
+      );
+    } finally {
+      setOutlookBusy(false);
+    }
+  }
+
+  async function showOutlookRecent() {
+    if (outlookBusy) return;
+    setOutlookBusy(true);
+    try {
+      const token = await loadSavedGitHubToken();
+      const recent = await fetchOutlookRecent(palmyEndpoint, token);
+      setOutlookRecent(recent.messages);
+      setOutlookNote(recent.detail);
+    } catch (e) {
+      setOutlookNote(
+        e instanceof Error ? e.message : 'Could not load recent Outlook mail.',
+      );
+    } finally {
+      setOutlookBusy(false);
+    }
+  }
+
+  async function prepareOutlook() {
+    if (outlookBusy) return;
+    setOutlookBusy(true);
+    try {
+      const token = await loadSavedGitHubToken();
+      setOutlookNote(
+        await prepareOutlookEmail(
+          { to: outlookTo, subject: outlookSubject, body: outlookBody },
+          palmyEndpoint,
+          token,
+        ),
+      );
+    } catch (e) {
+      setOutlookNote(
+        e instanceof Error ? e.message : 'Could not prepare that email. Nothing was sent.',
+      );
+    } finally {
+      setOutlookBusy(false);
+    }
+  }
 
   function newChat() {
     const id = `c-${Date.now()}`;
@@ -450,7 +844,7 @@ export default function App() {
     saveSetting('conversationId', id);
     setInput('');
     setTab('Chat');
-    setDrawerOpen(false);
+    closeDrawer();
     setModeMenuOpen(false);
     setPlusMenuOpen(false);
     setLiveError(null);
@@ -465,7 +859,7 @@ export default function App() {
     setConversationId(thread.id);
     saveSetting('conversationId', thread.id);
     setTab('Chat');
-    setDrawerOpen(false);
+    closeDrawer();
   }
 
   // Home-screen widget deep links (palmy-agent://chat/new?mode=Palmy,
@@ -476,10 +870,11 @@ export default function App() {
       const link = parseWidgetDeepLink(url);
       if (!link) return;
       deepLinkApplied.current = true;
-      setDrawerOpen(false);
+      closeDrawer();
       setModeMenuOpen(false);
       if (link.kind === 'tab') {
-        setTab(link.tab);
+        if (link.tab === 'Plugin') openPlugin(link.section ?? null);
+        else setTab(link.tab);
         return;
       }
       setMode(link.mode);
@@ -532,7 +927,6 @@ export default function App() {
 
   const NOT_CONNECTED_REASON: Record<string, string> = {
     ChatGPT: 'ChatGPT is not connected yet — it needs OpenAI API access/credits connected on the server. Your message was saved locally only — nothing was sent.',
-    Grok: 'Grok is not connected yet — it needs xAI API access added through the secure page. Your message was saved locally only — nothing was sent.',
   };
 
   async function attachmentPayload(
@@ -543,10 +937,13 @@ export default function App() {
     note: string;
   }> {
     if (!att) return { payload: null, note: '' };
-    if (!READABLE_MIME.test(att.mimeType)) {
+    const readable = replyMode === 'Grok' ? GROK_READABLE_MIME : READABLE_MIME;
+    if (!readable.test(att.mimeType)) {
       return {
         payload: null,
-        note: ` [Attached: ${att.name} (${att.mimeType || 'unknown type'}) — this file type cannot be read by ${replyMode} yet, so the file itself was NOT uploaded; it is saved on this iPhone only.]`,
+        note: replyMode === 'Grok'
+          ? ` [Attached: ${att.name} (${att.mimeType || 'unknown type'}) — Grok attach supports PNG/JPEG photos and text files only, so the file itself was NOT uploaded; it is saved on this iPhone only.]`
+          : ` [Attached: ${att.name} (${att.mimeType || 'unknown type'}) — this file type cannot be read by ${replyMode} yet, so the file itself was NOT uploaded; it is saved on this iPhone only.]`,
       };
     }
     if (att.size && att.size > MAX_UPLOAD_BYTES) {
@@ -596,7 +993,9 @@ export default function App() {
       }
       const reply = replyMode === 'Gemini'
         ? await fetchGeminiReply(history, palmyEndpoint, payload)
-        : await fetchPalmyReply(history, palmyEndpoint, payload);
+        : replyMode === 'Grok'
+          ? await fetchGrokReply(history, palmyEndpoint, payload)
+          : await fetchPalmyReply(history, palmyEndpoint, payload);
       await db.insert(messages).values({
         mode: replyMode, conversationId: threadId, role: 'assistant', body: reply, createdAt: Date.now(),
       });
@@ -706,17 +1105,21 @@ export default function App() {
       return;
     }
     setTranscribing(true);
-    setVoiceNote('Transcribing on the Palmy server…');
+    setVoiceNote('Transcribing…');
     try {
       const base64 = await new File(uri).base64();
+      // Queues/retries automatically if Palmy/backend is busy — the
+      // recording is kept and the transcript lands in the composer.
       const transcript = await transcribeVoice(
         { base64, mimeType: 'audio/m4a' },
         palmyEndpoint,
+        (note) => setVoiceNote(note),
       );
       if (transcript.toLowerCase().includes('(no speech heard)')) {
         setVoiceNote('No speech heard — nothing was added. Tap the mic and try again.');
       } else {
-        setInput(input.trim() ? `${input.trim()} ${transcript}` : transcript);
+        const current = useAppStore.getState().chatInput;
+        setInput(current.trim() ? `${current.trim()} ${transcript}` : transcript);
         setVoiceNote('Transcript added below — review it, then tap send.');
       }
     } catch (e) {
@@ -768,7 +1171,7 @@ export default function App() {
     });
     await load();
     requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: true }));
-    if (mode === 'Palmy' || mode === 'Gemini') {
+    if (mode === 'Palmy' || mode === 'Gemini' || mode === 'Grok') {
       await requestLiveReply(mode, body, conversationId, att);
       return;
     }
@@ -1006,7 +1409,10 @@ export default function App() {
 
     return (
       <ScrollView contentContainerStyle={s.settingsPage} keyboardShouldPersistTaps="handled">
-        <Text style={s.settingsTitle}>Settings</Text>
+        <View style={s.drawerBrand}>
+          <SparkleMark size={24} />
+          <Text style={s.settingsTitle}>Settings</Text>
+        </View>
 
         {showProfile && (
           <Pressable
@@ -1272,13 +1678,7 @@ export default function App() {
               <>
                 <Row
                   icon="◉" iconBg="#24403a" title="Face ID unlock"
-                  subtitle={
-                    faceSupport && !faceSupport.available
-                      ? 'Not available on this device'
-                      : faceEnabled
-                        ? 'On — locks when you leave the app'
-                        : 'Off — tap for details, switch to turn on'
-                  }
+                  subtitle={faceUnlockStatusLabel(faceEnabled, faceMethod)}
                   onPress={() => togglePanel('face')}
                   right={(
                     <Switch
@@ -1292,17 +1692,18 @@ export default function App() {
                 {expandedSetting === 'face' && (
                   <Detail>
                     <Text style={s.sub}>
+                      {faceUnlockStatusLabel(faceEnabled, faceMethod)}
                       {faceSupport && !faceSupport.available
-                        ? faceSupport.reason
+                        ? ` — ${faceSupport.reason}`
                         : faceEnabled
-                          ? 'On. Palmy Agent locks when you leave it and asks for Face ID when you come back. If Face ID is cancelled, the app stays locked with a retry button.'
-                          : 'Off. Turn it on and Palmy Agent asks for Face ID when you open it or come back to it.'}
+                          ? '. Palmy Agent locks when you leave it and asks again when you come back. If it is cancelled, the app stays locked with a retry button.'
+                          : '. Turn it on and Palmy Agent asks when you open it or come back to it.'}
                     </Text>
                     {!!faceSupport && <Text style={s.sub}>{faceSupport.detail}</Text>}
                     <Text style={s.sub}>
-                      In Expo Go, if iOS blocks Face ID-only unlock for Expo Go, iOS tries Face ID
-                      first and may offer your iPhone passcode instead — labelled honestly, never
-                      faked as Face ID. A standalone build uses Face ID only.
+                      {isExpoGo()
+                        ? 'Expo Go limit: Expo Go does not carry Palmy Agent\'s Face ID usage description, so iOS may show "Enter iPhone passcode for Expo Go" instead of Face ID. That passcode is not Face ID and is labelled passcode fallback. True Face ID needs an EAS development/production build (the Face ID usage description is already in app.json for that build). The app always tries real Face ID first (biometrics-only) before any fallback.'
+                        : 'This build carries Palmy Agent\'s Face ID usage description (app.json), so unlock is real Face ID first, biometrics-only, with no passcode fallback.'}
                     </Text>
                     <Text style={s.sub}>
                       Honest note: this is Face ID unlock for this app, not a true WebAuthn passkey.
@@ -1378,7 +1779,7 @@ export default function App() {
               <Row
                 icon="☰" iconBg="#243447" title="Chat history"
                 subtitle={`${threads.length} ${threads.length === 1 ? 'chat' : 'chats'} · ${msgs.length} ${msgs.length === 1 ? 'message' : 'messages'} saved on this iPhone`}
-                onPress={() => setDrawerOpen(true)}
+                onPress={openDrawer}
                 last={!showExport && !showClear}
               />
             )}
@@ -1471,9 +1872,12 @@ export default function App() {
                   message; other files stay on this iPhone only and say so. Gemini
                   mode replies live through this same backend (server-side Gemini
                   credential/model, no API key in the app), with the same attach
-                  support. ChatGPT
-                  (OpenAI API access/credits) and Grok (xAI API access via the secure
-                  page) stay not connected — the app does not fake them.
+                  support. Grok mode replies live through this same backend
+                  (xAI, XAI_API_KEY in the server environment only — Check
+                  backend above shows Grok connected/not connected; PNG/JPEG
+                  photos and text files attach, other files stay on this
+                  iPhone only). ChatGPT (OpenAI API access/credits) stays not
+                  connected — the app does not fake it.
                 </Text>
               </Detail>
             )}
@@ -1588,7 +1992,8 @@ export default function App() {
     );
   }
 
-  const canSend = (input.trim().length > 0 || !!attachment) && !palmyTyping && !recording && !transcribing;
+  const hasContent = input.trim().length > 0 || !!attachment;
+  const canSend = hasContent && !palmyTyping && !recording && !transcribing;
 
   if (!authReady) {
     return (
@@ -1606,10 +2011,19 @@ export default function App() {
         <Text style={s.lockFace}>◎</Text>
         <Text style={s.pageTitle}>Palmy Agent is locked</Text>
         <Text style={[s.sub, { textAlign: 'center' }]}>
-          {lockNote ?? 'Use Face ID to unlock. Your saved GitHub sign-in stays behind this lock.'}
+          {lockNote ??
+            (faceUnlockStatusLabel(faceEnabled, faceMethod) ===
+            'Face ID on — passcode fallback'
+              ? 'Face ID on — passcode fallback: in Expo Go iOS asks for your iPhone passcode (not Face ID). True Face ID needs an EAS development/production build. Your saved GitHub sign-in stays behind this lock.'
+              : 'Use Face ID to unlock. Your saved GitHub sign-in stays behind this lock.')}
         </Text>
         <Pressable style={[s.primaryBtn, { alignSelf: 'stretch' }]} onPress={unlockWithFace}>
-          <Text style={s.primaryBtnText}>Unlock with Face ID</Text>
+          <Text style={s.primaryBtnText}>
+            {faceUnlockStatusLabel(faceEnabled, faceMethod) ===
+            'Face ID on — passcode fallback'
+              ? 'Unlock — passcode fallback (Expo Go)'
+              : 'Unlock with Face ID'}
+          </Text>
         </Pressable>
         <Text style={[s.sub, { textAlign: 'center', fontSize: 13 }]}>
           Passkey-style face unlock for this app. True WebAuthn passkeys need a
@@ -1620,9 +2034,10 @@ export default function App() {
   }
 
   return (
+    <View style={s.root} {...drawerPanResponder.panHandlers}>
     <KeyboardAvoidingView
-      style={s.root}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      style={{ flex: 1 }}
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
     >
       <StatusBar style="light" />
 
@@ -1630,7 +2045,7 @@ export default function App() {
       <View style={s.topBar}>
         <Pressable
           style={s.iconBtn}
-          onPress={() => { setDrawerOpen(true); setModeMenuOpen(false); }}
+          onPress={openDrawer}
           accessibilityLabel="Open chat history"
         >
           <MenuIcon />
@@ -1641,16 +2056,36 @@ export default function App() {
             onPress={() => setModeMenuOpen((open) => !open)}
             accessibilityLabel={`Mode: ${mode}. Tap to change mode`}
           >
-            <Text style={s.modeText}>{mode === 'Palmy' ? 'Palmy Agent' : mode}</Text>
+            <Text style={s.modeText}>{mode === 'Palmy' ? 'Palmy Auto' : mode}</Text>
             <Text style={s.modeChevron}>{modeMenuOpen ? '⌃' : '⌄'}</Text>
           </Pressable>
         ) : (
-          <Text style={s.modeText}>{tab}</Text>
+          <Text style={s.modeText}>{tab === 'Plugin' ? (pluginSection ?? 'Plugin') : tab}</Text>
         )}
-        <Pressable style={s.iconBtn} onPress={newChat} accessibilityLabel="New chat">
-          <Text style={s.newChatIcon}>✎</Text>
-        </Pressable>
+        <View style={s.topBarRight}>
+          <Pressable style={s.iconBtn} onPress={newChat} accessibilityLabel="New chat">
+            <Text style={s.newChatIcon}>✎</Text>
+          </Pressable>
+          <Pressable
+            style={s.iconBtn}
+            onPress={() => { setTopMenuOpen((open) => !open); setModeMenuOpen(false); }}
+            accessibilityLabel="More options"
+          >
+            <Text style={s.topMenuIcon}>⋯</Text>
+          </Pressable>
+        </View>
       </View>
+
+      {topMenuOpen && (
+        <View style={s.topMenu}>
+          <Pressable style={s.modeRow} onPress={() => { setTopMenuOpen(false); setTab('Settings'); }}>
+            <Text style={s.modeRowTitle}>Settings</Text>
+          </Pressable>
+          <Pressable style={s.modeRow} onPress={() => { setTopMenuOpen(false); exportChatHistory(); }}>
+            <Text style={s.modeRowTitle}>Export chat history</Text>
+          </Pressable>
+        </View>
+      )}
 
       {modeMenuOpen && tab === 'Chat' && (
         <View style={s.modeMenu}>
@@ -1664,8 +2099,9 @@ export default function App() {
                 setModeMenuOpen(false);
               }}
             >
+              <View style={[s.modeDot, { backgroundColor: MODE_ACCENTS[m] }]} />
               <View style={{ flex: 1 }}>
-                <Text style={s.modeRowTitle}>{m === 'Palmy' ? 'Palmy Agent' : m}</Text>
+                <Text style={s.modeRowTitle}>{m === 'Palmy' ? 'Palmy Auto' : m}</Text>
                 <Text style={s.modeRowHint}>{MODE_HINTS[m]}</Text>
               </View>
               {mode === m && <Text style={s.check}>✓</Text>}
@@ -1678,17 +2114,30 @@ export default function App() {
         <>
           {visibleMsgs.length === 0 ? (
             <View style={s.empty}>
+              <SparkleMark size={40} />
               <Text style={s.greeting}>What can I help with?</Text>
-              <View style={s.chips}>
-                {SUGGESTIONS.map((prompt) => (
-                  <Pressable key={prompt} style={s.chip} onPress={() => send(prompt)}>
-                    <Text style={s.chipText}>{prompt}</Text>
+              <Text style={s.greetingSub}>Ask {mode === 'Palmy' ? 'Palmy Agent' : mode} anything</Text>
+              <View style={s.suggestionGrid}>
+                {SUGGESTIONS.map((item) => (
+                  <Pressable
+                    key={item.title}
+                    style={s.suggestionCard}
+                    onPress={() =>
+                      item.title === 'Check my Outlook'
+                        ? openPlugin('Outlook')
+                        : send(item.title)
+                    }
+                    accessibilityLabel={item.title}
+                  >
+                    <Text style={s.suggestionIcon}>{item.icon}</Text>
+                    <Text style={s.suggestionTitle}>{item.title}</Text>
+                    <Text style={s.suggestionHint}>{item.hint}</Text>
                   </Pressable>
                 ))}
               </View>
               <Text style={s.emptyNote}>
-                {mode === 'Palmy' || mode === 'Gemini'
-                  ? `${mode} replies are live. Tap + to attach a photo/file, mic to talk. Messages save on this iPhone.`
+                {mode === 'Palmy' || mode === 'Gemini' || mode === 'Grok'
+                  ? `${mode} replies are live${mode === 'Grok' ? ' once XAI_API_KEY is set on the server' : ''}. Tap + for photo/file or Plugin (Coding, Outlook, GitHub, TestFlight), mic to talk. Messages save on this iPhone.`
                   : mode === 'WhatsApp'
                     ? 'WhatsApp mode sends to you on WhatsApp via Palmy Agent — it asks before every send.'
                     : `${mode} is not connected yet — messages save locally only.`}
@@ -1701,6 +2150,9 @@ export default function App() {
               keyExtractor={(m) => String(m.id)}
               style={{ flex: 1 }}
               contentContainerStyle={s.messageList}
+              directionalLockEnabled
+              keyboardDismissMode="interactive"
+              keyboardShouldPersistTaps="handled"
               onContentSizeChange={() => listRef.current?.scrollToEnd({ animated: false })}
               renderItem={({ item }) => item.role === 'user' ? (
                 <View style={s.userBubble}>
@@ -1718,37 +2170,62 @@ export default function App() {
                   )}
                 </View>
               ) : (
-                <Text style={[s.assistantText, largeText && s.assistantTextLarge]}>{item.body}</Text>
+                <View style={s.assistantRow}>
+                  <Text style={[s.assistantText, largeText && s.assistantTextLarge]}>{item.body}</Text>
+                </View>
               )}
             />
           )}
 
           {plusMenuOpen && (
-            <View style={s.plusMenu}>
-              <Pressable style={s.plusRow} onPress={pickPhoto}>
+            <ScrollView style={s.plusMenu} keyboardShouldPersistTaps="handled">
+              {/* ChatGPT-style composer + sheet: attach, then Plugin/apps
+                  (Plugin is here, NOT in Settings — Ji correction). */}
+              <Pressable style={s.plusRow} onPress={pickPhoto} accessibilityLabel="Attach photo">
                 <Text style={s.plusRowText}>Attach photo</Text>
                 <Text style={s.plusRowHint}>From your photo library</Text>
               </Pressable>
-              <Pressable style={s.plusRow} onPress={pickFile}>
+              <Pressable style={s.plusRow} onPress={pickFile} accessibilityLabel="Attach file">
                 <Text style={s.plusRowText}>Attach file</Text>
                 <Text style={s.plusRowHint}>PDF, text, and more from Files</Text>
               </Pressable>
-              <Pressable
-                style={s.plusRow}
-                onPress={() => { setPlusMenuOpen(false); setTab('Coding'); }}
-              >
-                <Text style={s.plusRowText}>New coding draft</Text>
-                <Text style={s.plusRowHint}>Saved on device</Text>
+              <Text style={s.plusSection}>Plugin</Text>
+              <Pressable style={s.plusRow} onPress={() => openPlugin(null)} accessibilityLabel="Plugin">
+                <Text style={s.plusRowText}>⬢  Plugin</Text>
+                <Text style={s.plusRowHint}>Coding · Outlook · GitHub · TestFlight — real status</Text>
               </Pressable>
-              <Pressable style={s.plusRow} onPress={startVoice}>
+              <Pressable style={s.plusRow} onPress={() => openPlugin('Coding')} accessibilityLabel="Plugin: Coding">
+                <Text style={s.plusRowText}>{'</>'}  Coding</Text>
+                <Text style={s.plusRowHint}>{drafts.length} {drafts.length === 1 ? 'draft' : 'drafts'} saved on this iPhone · live builds through Coding Bot</Text>
+              </Pressable>
+              <Pressable style={s.plusRow} onPress={() => openPlugin('Outlook')} accessibilityLabel="Plugin: Outlook">
+                <Text style={s.plusRowText}>✉  Outlook</Text>
+                <Text style={s.plusRowHint}>
+                  {outlookStatus?.connected && !outlookStatus.needsReauth
+                    ? `Connected through Wally: ${outlookStatus.accounts.map((a) => a.displayName).join(', ') || 'mailbox'}`
+                    : outlookStatus?.needsReauth
+                      ? 'Needs Microsoft sign-in again — tap to reconnect'
+                      : 'Tap Connect Outlook there for the real sign-in step'}
+                </Text>
+              </Pressable>
+              <Pressable style={s.plusRow} onPress={() => openPlugin('GitHub')} accessibilityLabel="Plugin: GitHub">
+                <Text style={s.plusRowText}>⎇  GitHub</Text>
+                <Text style={s.plusRowHint}>{githubProfile ? `Signed in as @${githubProfile.login} · saved on this iPhone` : 'Not signed in — sign in once, saved on this iPhone'}</Text>
+              </Pressable>
+              <Pressable style={s.plusRow} onPress={() => openPlugin('TestFlight')} accessibilityLabel="Plugin: TestFlight">
+                <Text style={s.plusRowText}>✈  TestFlight</Text>
+                <Text style={s.plusRowHint}>Not on TestFlight yet — exact missing steps inside</Text>
+              </Pressable>
+              <Pressable style={s.plusRow} onPress={startVoice} accessibilityLabel="Voice input">
                 <Text style={s.plusRowText}>Voice input</Text>
                 <Text style={s.plusRowHint}>Record, transcribe, review, then send</Text>
               </Pressable>
-            </View>
+            </ScrollView>
           )}
 
           {liveTypingMode && mode === liveTypingMode && (
             <View style={s.typingRow}>
+              <SparkleMark size={18} />
               <ActivityIndicator color="#b4b4b4" size="small" />
               <Text style={s.typingText}>{liveTypingMode} is typing…</Text>
             </View>
@@ -1773,7 +2250,7 @@ export default function App() {
                 <Text style={s.attachPreviewName} numberOfLines={1}>{attachment.name}</Text>
                 <Text style={s.attachPreviewHint}>
                   {formatSize(attachment.size)}
-                  {(mode === 'Palmy' || mode === 'Gemini') && READABLE_MIME.test(attachment.mimeType) && (!attachment.size || attachment.size <= MAX_UPLOAD_BYTES)
+                  {((mode === 'Palmy' || mode === 'Gemini') && READABLE_MIME.test(attachment.mimeType) || mode === 'Grok' && GROK_READABLE_MIME.test(attachment.mimeType)) && (!attachment.size || attachment.size <= MAX_UPLOAD_BYTES)
                     ? ` · will be sent to ${mode} with your message`
                     : ' · saved on this iPhone only, not uploaded'}
                 </Text>
@@ -1807,13 +2284,19 @@ export default function App() {
             </View>
           )}
 
-          {/* Rounded pill composer */}
-          <View style={s.composerWrap}>
+          {/* One-row composer pill (ChatGPT/Gemini height): + left, Ask
+              Palmy/WhatsApp center, mic + blue voice/send right. Grows only
+              with multiline text to a cap — never a tall empty oval. No
+              usage/limit banner — Palmy has no real limit to show. */}
+          <View style={[s.composerWrap, keyboardHeight > 0 && s.composerWrapKeyboard]}>
             <View style={s.composer}>
               <Pressable
                 style={s.composerBtn}
-                onPress={() => setPlusMenuOpen((open) => !open)}
-                accessibilityLabel="More options"
+                onPress={() => {
+                  if (!plusMenuOpen) Keyboard.dismiss();
+                  setPlusMenuOpen((open) => !open);
+                }}
+                accessibilityLabel="Add photo, file, or Plugin"
               >
                 <Text style={s.plusIcon}>+</Text>
               </Pressable>
@@ -1821,36 +2304,103 @@ export default function App() {
                 style={s.composerInput}
                 value={input}
                 onChangeText={setInput}
-                placeholder="Message Palmy Agent"
+                placeholder={`Ask ${mode === 'Palmy' ? 'Palmy' : mode}`}
                 placeholderTextColor="#8e8e8e"
                 multiline
+                textAlignVertical="center"
+                accessibilityLabel={`Ask ${mode === 'Palmy' ? 'Palmy' : mode}`}
               />
-              <Pressable
-                style={[s.composerBtn, recording && s.micRecording]}
-                onPress={() => (recording ? stopVoice(false) : startVoice())}
+              <CoolMicButton
+                recording={recording}
+                recordSecs={recordSecs}
                 disabled={transcribing}
-                accessibilityLabel={recording ? 'Stop recording and transcribe' : 'Voice input'}
-              >
-                <MicIcon />
-              </Pressable>
-              <Pressable
-                style={[s.sendBtn, !canSend && s.sendBtnOff]}
-                onPress={() => send()}
-                disabled={!canSend}
-                accessibilityLabel="Send message"
-              >
-                <Text style={[s.sendIcon, !canSend && s.sendIconOff]}>↑</Text>
-              </Pressable>
+                onPress={() => (recording ? stopVoice(false) : startVoice())}
+              />
+              <CoolVoiceSendButton
+                hasContent={hasContent}
+                recording={recording}
+                disabled={palmyTyping || transcribing}
+                onPress={() => (canSend ? send() : recording ? stopVoice(false) : startVoice())}
+                accessibilityLabel={canSend ? 'Send message' : recording ? 'Stop recording and transcribe' : 'Voice input'}
+              />
             </View>
           </View>
         </>
       )}
 
-      {tab === 'Coding' && (
+      {/* Plugin page (Ji, 2026-12-10): Coding / Outlook / GitHub /
+          TestFlight live here with real status — no Screens list.
+          Opened from the composer + menu / drawer Apps row, not Settings. */}
+      {tab === 'Plugin' && pluginSection === null && (
+        <ScrollView contentContainerStyle={s.page}>
+          <Text style={s.pageTitle}>Plugin</Text>
+          <Text style={s.sub}>
+            Coding, Outlook, GitHub, and TestFlight in one place. Tap one
+            for its real status and next step.
+          </Text>
+          {(
+            [
+              {
+                section: 'Coding' as PluginSection,
+                icon: '</>',
+                status: `${drafts.length} coding ${drafts.length === 1 ? 'draft' : 'drafts'} saved on this iPhone · live builds go through Coding Bot on WhatsApp`,
+              },
+              {
+                section: 'Outlook' as PluginSection,
+                icon: '✉',
+                status:
+                  outlookStatus?.connected && !outlookStatus.needsReauth
+                    ? `Connected through Wally: ${outlookStatus.accounts.map((a) => a.displayName).join(', ') || 'mailbox'}`
+                    : outlookStatus?.needsReauth
+                      ? 'Needs Microsoft sign-in again — tap to reconnect'
+                      : outlookStatus
+                        ? 'Not connected yet — tap Connect Outlook for the sign-in step'
+                        : 'Tap to check / connect through Wally (GitHub sign-in verified first)',
+              },
+              {
+                section: 'GitHub' as PluginSection,
+                icon: '⎇',
+                status: githubProfile
+                  ? `Signed in as @${githubProfile.login} · saved on this iPhone`
+                  : 'Not signed in — sign in once, saved on this iPhone',
+              },
+              {
+                section: 'TestFlight' as PluginSection,
+                icon: '✈',
+                status:
+                  'Not on TestFlight yet — needs Apple Developer enrollment, an App Store Connect record, and an EAS build',
+              },
+            ]
+          ).map((item) => (
+            <Pressable
+              key={item.section}
+              style={s.card}
+              onPress={() => setPluginSection(item.section)}
+              accessibilityLabel={`Plugin: ${item.section}`}
+            >
+              <Text style={s.cardTitle}>{item.icon}  {item.section}</Text>
+              <Text style={s.body}>{item.status}</Text>
+            </Pressable>
+          ))}
+          <Text style={s.sub}>
+            Sends, writes, invites, and uploads require Ji approval before
+            they ever run. No secrets are stored in the app.
+          </Text>
+        </ScrollView>
+      )}
+
+      {tab === 'Plugin' && pluginSection === 'Coding' && (
         <ScrollView contentContainerStyle={s.page} keyboardShouldPersistTaps="handled">
+          <Pressable onPress={() => setPluginSection(null)} accessibilityLabel="Back to Plugin">
+            <Text style={s.pluginBack}>‹ Plugin</Text>
+          </Pressable>
           <Text style={s.pageTitle}>Coding drafts</Text>
           <Text style={s.sub}>
-            Saved locally in SQLite through Drizzle. Live Coding Bot builds are not connected in this app yet.
+            Saved locally in SQLite through Drizzle ({drafts.length}{' '}
+            {drafts.length === 1 ? 'draft' : 'drafts'}). Live builds: text
+            Coding Bot on WhatsApp with what to build — in-app sending to
+            Coding Bot is not wired yet, so drafts stay on this iPhone
+            until you send one that way.
           </Text>
           <TextInput
             style={s.field}
@@ -1870,9 +2420,19 @@ export default function App() {
           <Pressable style={s.primaryBtn} onPress={saveDraft}>
             <Text style={s.primaryBtnText}>Save draft</Text>
           </Pressable>
-          <Pressable style={s.secondaryBtn} onPress={() => notConnected('Coding Bot')}>
+          <Pressable
+            style={s.secondaryBtn}
+            onPress={() =>
+              setCodingNote(
+                draftTitle.trim() || draftBody.trim()
+                  ? 'Next step: save the draft, then text Coding Bot on WhatsApp with the same request — it builds and sends the result back there. Nothing was sent from this app.'
+                  : 'Write a draft first, save it, then text Coding Bot on WhatsApp with the request. Nothing was sent from this app.',
+              )
+            }
+          >
             <Text style={s.secondaryBtnText}>Send to Coding Bot</Text>
           </Pressable>
+          {!!codingNote && <Text style={s.sub}>{codingNote}</Text>}
           {drafts.map((d) => (
             <View key={d.id} style={s.card}>
               <Text style={s.cardTitle}>{d.title}</Text>
@@ -1890,13 +2450,143 @@ export default function App() {
         </ScrollView>
       )}
 
-      {tab === 'GitHub' && (
+      {tab === 'Plugin' && pluginSection === 'Outlook' && (
+        <ScrollView contentContainerStyle={s.page} keyboardShouldPersistTaps="handled">
+          <Pressable onPress={() => setPluginSection(null)} accessibilityLabel="Back to Plugin">
+            <Text style={s.pluginBack}>‹ Plugin</Text>
+          </Pressable>
+          <Text style={s.pageTitle}>Outlook</Text>
+          <Text style={s.sub}>
+            {outlookStatus?.connected && !outlookStatus.needsReauth
+              ? `Connected through Wally: ${outlookStatus.accounts.map((a) => a.displayName).join(', ') || 'your mailbox'}. No Microsoft password or token is in this app.`
+              : 'Connect Outlook through the Palmy backend + Python agent using Wally’s connected Outlook route. No Microsoft password or token is in this app — Ji’s saved GitHub sign-in is verified first, so only Ji’s app can see mail.'}
+          </Text>
+          {!githubProfile && (
+            <Pressable style={s.secondaryBtn} onPress={() => setPluginSection('GitHub')}>
+              <Text style={s.secondaryBtnText}>First: sign in with GitHub (Plugin → GitHub)</Text>
+            </Pressable>
+          )}
+          <Pressable
+            style={[s.primaryBtn, outlookBusy && s.sendBtnOff]}
+            onPress={checkOutlook}
+            disabled={outlookBusy}
+            accessibilityLabel="Connect Outlook"
+          >
+            <Text style={s.primaryBtnText}>
+              {outlookBusy
+                ? 'Checking Outlook…'
+                : outlookStatus?.connected && !outlookStatus.needsReauth
+                  ? 'Check Outlook again'
+                  : outlookStatus?.needsReauth
+                    ? 'Reconnect Outlook'
+                    : 'Connect Outlook'}
+            </Text>
+          </Pressable>
+          {!!outlookStatus?.connectUrl && (
+            <Pressable
+              style={s.secondaryBtn}
+              onPress={() =>
+                Linking.openURL(outlookStatus.connectUrl as string).catch(() =>
+                  setOutlookNote('Could not open Microsoft sign-in. Ask Wally for the Connect Outlook Mail link, finish sign-in, then tap Connect Outlook again.'),
+                )
+              }
+            >
+              <Text style={s.secondaryBtnText}>Open Microsoft sign-in</Text>
+            </Pressable>
+          )}
+          {!!outlookStatus?.addAccountUrl && (
+            <Pressable
+              style={s.secondaryBtn}
+              onPress={() =>
+                Linking.openURL(outlookStatus.addAccountUrl as string).catch(() =>
+                  setOutlookNote('Could not open the add-mailbox page. Ask Wally to add the other Outlook mailbox, then tap Check Outlook again.'),
+                )
+              }
+            >
+              <Text style={s.secondaryBtnText}>Add another Outlook mailbox</Text>
+            </Pressable>
+          )}
+          {!!outlookNote && <Text style={s.sub}>{outlookNote}</Text>}
+          {outlookStatus?.connected && !outlookStatus.needsReauth && (
+            <>
+              <Pressable
+                style={[s.secondaryBtn, outlookBusy && s.sendBtnOff]}
+                onPress={showOutlookRecent}
+                disabled={outlookBusy}
+              >
+                <Text style={s.secondaryBtnText}>Show recent mail</Text>
+              </Pressable>
+              {outlookRecent?.length === 0 && (
+                <Text style={s.sub}>No recent mail returned (bulk mail is filtered).</Text>
+              )}
+              {outlookRecent?.map((m, i) => (
+                <View key={`${m.subject}-${i}`} style={s.card}>
+                  <Text style={s.cardTitle}>
+                    {m.isRead ? '' : '● '}{m.subject}
+                  </Text>
+                  <Text style={s.threadHint}>
+                    {m.from}{m.date ? ` · ${m.date}` : ''}
+                    {m.hasAttachments ? ' · attachment' : ''}
+                  </Text>
+                  {!!m.preview && <Text style={s.body}>{m.preview}</Text>}
+                </View>
+              ))}
+              <Text style={s.pageTitle}>Prepare an email</Text>
+              <Text style={s.sub}>
+                Prepare only — nothing is sent from this app. Sending needs
+                Ji approval through Wally first.
+              </Text>
+              <TextInput
+                style={s.field}
+                value={outlookTo}
+                onChangeText={setOutlookTo}
+                placeholder="To (email)"
+                placeholderTextColor="#8e8e8e"
+                autoCapitalize="none"
+                keyboardType="email-address"
+              />
+              <TextInput
+                style={s.field}
+                value={outlookSubject}
+                onChangeText={setOutlookSubject}
+                placeholder="Subject"
+                placeholderTextColor="#8e8e8e"
+              />
+              <TextInput
+                style={[s.field, { minHeight: 100 }]}
+                value={outlookBody}
+                onChangeText={setOutlookBody}
+                placeholder="Message"
+                placeholderTextColor="#8e8e8e"
+                multiline
+              />
+              <Pressable
+                style={[s.secondaryBtn, outlookBusy && s.sendBtnOff]}
+                onPress={prepareOutlook}
+                disabled={outlookBusy}
+              >
+                <Text style={s.secondaryBtnText}>Prepare email (does not send)</Text>
+              </Pressable>
+            </>
+          )}
+          <Text style={s.sub}>
+            Sends, writes, invites, and uploads require Ji approval before
+            they ever run.
+          </Text>
+        </ScrollView>
+      )}
+
+      {tab === 'Plugin' && pluginSection === 'GitHub' && (
         <ScrollView contentContainerStyle={s.page}>
+          <Pressable onPress={() => setPluginSection(null)} accessibilityLabel="Back to Plugin">
+            <Text style={s.pluginBack}>‹ Plugin</Text>
+          </Pressable>
           <Text style={s.pageTitle}>GitHub</Text>
           <Text style={s.sub}>
             Sign in with GitHub once — the app saves your sign-in in secure storage on this
             iPhone, so closing and reopening the app keeps you signed in. You approve on
             GitHub's own page; never paste a code, password, or token into chat.
+            This saved sign-in also unlocks Plugin → Outlook.
           </Text>
           {renderGitHubCard()}
           <Text style={s.sub}>
@@ -1910,17 +2600,20 @@ export default function App() {
         </ScrollView>
       )}
 
-      {(['Outlook', 'TestFlight'] as Tab[]).includes(tab) && (
+      {tab === 'Plugin' && pluginSection === 'TestFlight' && (
         <ScrollView contentContainerStyle={s.page}>
-          <Text style={s.pageTitle}>{tab}</Text>
-          <Text style={s.sub}>
-            {tab === 'TestFlight'
-              ? 'Not on TestFlight yet. This Expo build runs in Expo Go for testing. TestFlight needs Apple Developer enrollment, an App Store Connect app record, and an EAS/Xcode build — see README.'
-              : `${tab} is not connected yet in this Expo build. No account, token, or password is stored in the app.`}
-          </Text>
-          <Pressable style={s.primaryBtn} onPress={() => notConnected(tab)}>
-            <Text style={s.primaryBtnText}>Connect {tab}</Text>
+          <Pressable onPress={() => setPluginSection(null)} accessibilityLabel="Back to Plugin">
+            <Text style={s.pluginBack}>‹ Plugin</Text>
           </Pressable>
+          <Text style={s.pageTitle}>TestFlight</Text>
+          <Text style={s.sub}>
+            Not on TestFlight yet. This Expo build runs in Expo Go for
+            testing. Missing, in order: (1) Apple Developer Program
+            enrollment with Ji’s existing Apple ID, (2) an App Store
+            Connect app record for com.palmyflask.palmyagent, (3) an EAS
+            production build + submit. Next step is Ji’s Apple enrollment
+            — see README “TestFlight / EAS”.
+          </Text>
           <Text style={s.sub}>
             Sends, writes, invites, and uploads require Ji approval before they ever run.
           </Text>
@@ -1928,105 +2621,248 @@ export default function App() {
       )}
 
       {tab === 'Settings' && renderSettings()}
+    </KeyboardAvoidingView>
 
-      {/* History drawer */}
-      {drawerOpen && (
-        <View style={s.drawerOverlay}>
-          <View style={s.drawer}>
+      {/* Gemini-style drawer (video reference, Palmy branding only): slides
+          over the dimmed chat, near-black, "Palmy" wordmark + search icon,
+          New chat / Library / Images / Scheduled / Students /
+          Notebooks / All, then the real saved chat history. No Screens
+          list and no More list (Ji, 2026-12-10) — Coding / Outlook /
+          GitHub / TestFlight are in Plugin (composer + menu, or the
+          drawer Apps → Plugin row; NOT in Settings). Library =
+          chats with attachments, Images = chats with photos, Students =
+          study/school chats, Notebooks = real coding drafts, Scheduled is
+          honest (nothing is scheduled / not connected), All resets. The
+          bottom account row is Ji's real profile; the pill says Free —
+          there is no paid Palmy plan to upgrade to. */}
+      {(() => {
+        const q = drawerQuery.trim().toLowerCase();
+        const matchesFilter = (thread: Thread) => {
+          if (drawerFilter === 'Library') return thread.hasAttachment;
+          if (drawerFilter === 'Images') return thread.hasImage;
+          if (drawerFilter === 'Scheduled') return false;
+          if (drawerFilter === 'Students') return /study|school|homework|learn|class|exam|quiz|math|essay/i.test(thread.title);
+          return true;
+        };
+        const visibleThreads = threads.filter((thread) =>
+          matchesFilter(thread) &&
+          (!q || thread.title.toLowerCase().includes(q) || thread.mode.toLowerCase().includes(q)));
+        const groups = ['Today', 'Previous 7 days', 'Older']
+          .map((label) => ({ label, items: visibleThreads.filter((th) => threadGroup(th.updatedAt) === label) }))
+          .filter((g) => g.items.length > 0);
+        const navRow = (icon: string, label: string, filter: DrawerFilter, hint?: string) => (
+          <Pressable
+            key={label}
+            style={[s.drawerNavRow, drawerFilter === filter && s.threadRowActive]}
+            onPress={() => setDrawerFilter(filter)}
+            accessibilityLabel={label}
+          >
+            <Text style={s.drawerNavIcon}>{icon}</Text>
+            <View style={{ flex: 1 }}>
+              <Text style={s.drawerNavText}>{label}</Text>
+              {!!hint && <Text style={s.threadHint}>{hint}</Text>}
+            </View>
+            {drawerFilter === filter && <Text style={s.check}>✓</Text>}
+          </Pressable>
+        );
+        const emptyText = q
+          ? `No chats match “${drawerQuery.trim()}”.`
+          : drawerFilter === 'Library'
+            ? 'No chats with attachments yet. Attach a photo or file and it will show in Library.'
+            : drawerFilter === 'Images'
+              ? 'No chats with photos yet. Attach a photo and it will show in Images.'
+              : drawerFilter === 'Scheduled'
+                ? 'No scheduled chats. Scheduling is not connected yet — nothing is scheduled.'
+                : drawerFilter === 'Students'
+                  ? 'No study chats yet. Ask Palmy to help you study and it will show here.'
+                  : drawerFilter === 'Notebooks'
+                    ? 'No notebooks yet. Coding drafts you save show here.'
+                    : 'No saved chats yet. Send a message and it will show here.';
+        return (
+        <View
+          style={[s.drawerOverlay, { paddingBottom: keyboardHeight }]}
+          pointerEvents={drawerOpen ? 'auto' : 'none'}
+          accessibilityElementsHidden={!drawerOpen}
+          importantForAccessibility={drawerOpen ? 'auto' : 'no-hide-descendants'}
+        >
+          <Animated.View
+            style={[s.drawer, {
+              width: drawerWidth,
+              transform: [{ translateX: drawerProgress.interpolate({ inputRange: [0, 1], outputRange: [-drawerWidth, 0] }) }],
+            }]}
+          >
             <View style={s.drawerHeader}>
-              <Text style={s.drawerTitle}>Palmy Agent</Text>
+              <Text style={s.drawerWordmark}>Palmy</Text>
               <Pressable
                 style={s.iconBtn}
-                onPress={() => setDrawerOpen(false)}
-                accessibilityLabel="Close history"
+                onPress={() => {
+                  if (drawerSearchOpen) Keyboard.dismiss();
+                  setDrawerSearchOpen((open) => !open);
+                }}
+                accessibilityLabel="Search chats"
               >
-                <Text style={s.closeIcon}>✕</Text>
+                <Text style={s.drawerSearchIcon}>⌕</Text>
               </Pressable>
             </View>
-            <ScrollView contentContainerStyle={s.drawerScroll}>
-              <Pressable style={s.drawerNewChat} onPress={newChat}>
-                <Text style={s.drawerNewChatText}>✎  New chat</Text>
-              </Pressable>
-
-              <Text style={s.drawerSection}>Chats</Text>
-              {threads.length === 0 ? (
-                <Text style={s.drawerEmpty}>No saved chats yet. Send a message and it will show here.</Text>
-              ) : threads.map((thread) => {
-                const active = thread.id === conversationId && thread.mode === mode && tab === 'Chat';
-                return (
-                  <View key={`${thread.mode}:${thread.id}`} style={[s.threadRow, active && s.threadRowActive]}>
-                    <Pressable style={{ flex: 1 }} onPress={() => openThread(thread)}>
-                      <Text style={s.threadTitle} numberOfLines={1}>{thread.title}</Text>
-                      <Text style={s.threadHint}>
-                        {thread.mode} · {new Date(thread.updatedAt).toLocaleDateString()}
-                      </Text>
-                    </Pressable>
-                    <Pressable
-                      style={s.threadDelete}
-                      onPress={() => deleteThread(thread)}
-                      accessibilityLabel={`Delete chat: ${thread.title}`}
-                    >
-                      <Text style={s.threadDeleteText}>✕</Text>
-                    </Pressable>
-                  </View>
-                );
-              })}
-
-              <Text style={s.drawerSection}>Screens</Text>
-              {TABS.map(({ tab: t, hint }) => (
-                <Pressable
-                  key={t}
-                  style={[s.threadRow, tab === t && s.threadRowActive]}
-                  onPress={() => { setTab(t); setDrawerOpen(false); }}
-                >
-                  <View style={{ flex: 1 }}>
-                    <Text style={s.threadTitle}>{t}</Text>
-                    <Text style={s.threadHint}>{hint}</Text>
-                  </View>
-                  {tab === t && <Text style={s.check}>✓</Text>}
-                </Pressable>
-              ))}
-              <Text style={s.drawerSection}>Account</Text>
-              <Pressable
-                style={s.threadRow}
-                onPress={() => { setTab('GitHub'); setDrawerOpen(false); }}
-              >
-                {githubProfile?.avatarUrl ? (
-                  <Image source={{ uri: githubProfile.avatarUrl }} style={s.avatarSmall} />
-                ) : (
-                  <View style={s.avatarSmall} />
+            {(drawerSearchOpen || !!drawerQuery) && (
+              <View style={s.drawerSearch}>
+                <Text style={s.settingsSearchIcon}>⌕</Text>
+                <TextInput
+                  style={s.settingsSearchInput}
+                  value={drawerQuery}
+                  onChangeText={setDrawerQuery}
+                  placeholder="Search chats"
+                  placeholderTextColor="#8e8e8e"
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  returnKeyType="search"
+                  accessibilityLabel="Search chats"
+                />
+                {!!drawerQuery && (
+                  <Pressable onPress={() => setDrawerQuery('')} accessibilityLabel="Clear chat search">
+                    <Text style={s.threadDeleteText}>✕</Text>
+                  </Pressable>
                 )}
-                <View style={{ flex: 1 }}>
-                  <Text style={s.threadTitle}>
-                    {githubProfile ? `@${githubProfile.login}` : 'Sign in with GitHub'}
-                  </Text>
-                  <Text style={s.threadHint}>
-                    {githubProfile
-                      ? 'GitHub · signed in · saved on this iPhone'
-                      : 'Stays signed in when you reopen the app'}
-                  </Text>
-                </View>
+              </View>
+            )}
+            <ScrollView style={{ flex: 1 }} contentContainerStyle={s.drawerScroll} keyboardShouldPersistTaps="handled" directionalLockEnabled>
+              <Pressable style={s.drawerNavRow} onPress={newChat} accessibilityLabel="New chat">
+                <Text style={s.drawerNavIcon}>✎</Text>
+                <Text style={s.drawerNavText}>New chat</Text>
               </Pressable>
+              {navRow('▤', 'Library', 'Library')}
+              {navRow('◧', 'Images', 'Images')}
+              {navRow('◷', 'Scheduled', 'Scheduled')}
+              {navRow('✦', 'Students', 'Students')}
+              <View style={s.drawerNotebooksRow}>
+                <Pressable
+                  style={[s.drawerNavRow, { flex: 1 }, drawerFilter === 'Notebooks' && s.threadRowActive]}
+                  onPress={() => setDrawerFilter('Notebooks')}
+                  accessibilityLabel="Notebooks"
+                >
+                  <Text style={s.drawerNavIcon}>▦</Text>
+                  <Text style={s.drawerNavText}>Notebooks</Text>
+                </Pressable>
+                <Pressable
+                  style={[s.drawerAllPill, drawerFilter === 'All' && s.drawerAllPillActive]}
+                  onPress={() => setDrawerFilter('All')}
+                  accessibilityLabel="All chats"
+                >
+                  <Text style={s.drawerAllPillText}>All</Text>
+                </Pressable>
+              </View>
+
+              <Text style={s.drawerSection}>Apps</Text>
+              <Pressable
+                style={s.drawerNavRow}
+                onPress={() => openPlugin(null)}
+                accessibilityLabel="Plugin"
+              >
+                <Text style={s.drawerNavIcon}>⬢</Text>
+                <View style={{ flex: 1 }}>
+                  <Text style={s.drawerNavText}>Plugin</Text>
+                  <Text style={s.threadHint}>Coding · Outlook · GitHub · TestFlight</Text>
+                </View>
+                <Text style={s.settingsChevron}>›</Text>
+              </Pressable>
+
+              <Text style={s.drawerSection}>
+                {drawerFilter === 'All' ? 'Chats' : drawerFilter}
+              </Text>
+              {drawerFilter === 'Notebooks' ? (
+                drafts.length === 0 ? (
+                  <Text style={s.drawerEmpty}>{emptyText}</Text>
+                ) : drafts.map((d) => (
+                  <Pressable
+                    key={d.id}
+                    style={s.threadRow}
+                    onPress={() => openPlugin('Coding')}
+                    accessibilityLabel={`Notebook: ${d.title}`}
+                  >
+                    <Text style={s.drawerNavIcon}>▦</Text>
+                    <View style={{ flex: 1 }}>
+                      <Text style={s.threadTitle} numberOfLines={1}>{d.title}</Text>
+                      <Text style={s.threadHint}>Coding draft · {new Date(d.updatedAt).toLocaleDateString()}</Text>
+                    </View>
+                  </Pressable>
+                ))
+              ) : groups.length === 0 ? (
+                <Text style={s.drawerEmpty}>{emptyText}</Text>
+              ) : groups.map((group) => (
+                <View key={group.label}>
+                  <Text style={s.drawerSection}>{group.label}</Text>
+                  {group.items.map((thread) => {
+                    const active = thread.id === conversationId && thread.mode === mode && tab === 'Chat';
+                    return (
+                      <View key={`${thread.mode}:${thread.id}`} style={[s.threadRow, active && s.threadRowActive]}>
+                        <Pressable style={{ flex: 1 }} onPress={() => openThread(thread)}>
+                          <Text style={s.threadTitle} numberOfLines={1}>{thread.title}</Text>
+                          <Text style={s.threadHint}>{thread.mode} · {new Date(thread.updatedAt).toLocaleDateString()}</Text>
+                        </Pressable>
+                        <Pressable style={s.threadDelete} onPress={() => deleteThread(thread)} accessibilityLabel={`Delete chat: ${thread.title}`}>
+                          <Text style={s.threadDeleteText}>✕</Text>
+                        </Pressable>
+                      </View>
+                    );
+                  })}
+                </View>
+              ))}
               <Text style={s.drawerFoot}>
                 Chats, drafts, and settings save on this iPhone in SQLite.
                 {faceEnabled ? ' Face ID unlock is on.' : ''}
               </Text>
             </ScrollView>
-          </View>
-          <Pressable
-            style={s.drawerScrim}
-            onPress={() => setDrawerOpen(false)}
-            accessibilityLabel="Close history"
-          />
+            <View style={s.drawerFooter}>
+              <Pressable
+                style={[s.threadRow, s.drawerFooterRow, { flex: 1 }]}
+                onPress={() => openPlugin('GitHub')}
+                accessibilityLabel="Account"
+              >
+                {githubProfile?.avatarUrl ? (
+                  <Image source={{ uri: githubProfile.avatarUrl }} style={s.avatarSmall} />
+                ) : (
+                  <View style={[s.avatarSmall, s.profileAvatarFallback, s.drawerAvatarFallback]}>
+                    <Text style={s.drawerAvatarInitial}>{(name.trim()[0] ?? 'J').toUpperCase()}</Text>
+                  </View>
+                )}
+                <View style={{ flex: 1 }}>
+                  <Text style={s.threadTitle} numberOfLines={1}>
+                    {githubProfile ? `@${githubProfile.login}` : (name.trim() || 'Ji')}
+                  </Text>
+                  <Text style={s.threadHint} numberOfLines={1}>
+                    {githubProfile ? `${name.trim() || 'Ji'} · GitHub signed in` : 'Sign in with GitHub'}
+                  </Text>
+                </View>
+              </Pressable>
+              <Pressable
+                style={s.drawerFreePill}
+                onPress={() => Alert.alert('Free plan', 'Palmy Agent has no paid plan — there is nothing to upgrade to and nothing to pay.')}
+                accessibilityLabel="Free plan"
+              >
+                <Text style={s.drawerFreePillText}>Free</Text>
+              </Pressable>
+              <Pressable
+                style={s.iconBtn}
+                onPress={() => { setTab('Settings'); closeDrawer(); }}
+                accessibilityLabel="Settings"
+              >
+                <Text style={s.drawerSettingsIcon}>⚙</Text>
+              </Pressable>
+            </View>
+          </Animated.View>
+          <Animated.View style={[s.drawerScrim, { opacity: drawerProgress }]}>
+            <Pressable style={{ flex: 1 }} onPress={closeDrawer} accessibilityLabel="Close history" />
+          </Animated.View>
         </View>
-      )}
-    </KeyboardAvoidingView>
+        );
+      })()}
+    </View>
   );
 }
 
-const BG = '#0d0d0d';
-const SURFACE = '#171717';
-const RAISED = '#2f2f2f';
+const BG = '#0e0f11';
+const SURFACE = '#1b1c1e';
+const RAISED = '#2a2b2e';
 const TEXT = '#ececec';
 const MUTED = '#b4b4b4';
 const FAINT = '#8e8e8e';
@@ -2052,6 +2888,13 @@ const s = StyleSheet.create({
   menuIcon: { gap: 5 },
   menuLine: { width: 20, height: 2, borderRadius: 1, backgroundColor: TEXT },
   newChatIcon: { color: TEXT, fontSize: 20 },
+  topBarRight: { flexDirection: 'row', alignItems: 'center' },
+  topMenuIcon: { color: TEXT, fontSize: 22, fontWeight: '700' },
+  topMenu: {
+    position: 'absolute', top: Platform.OS === 'ios' ? 104 : 82, right: 16, zIndex: 20,
+    minWidth: 220, backgroundColor: '#212121',
+    borderRadius: 18, borderWidth: 1, borderColor: RAISED, padding: 6,
+  },
   closeIcon: { color: MUTED, fontSize: 16 },
   modeBtn: {
     flexDirection: 'row', alignItems: 'center', gap: 4,
@@ -2063,6 +2906,7 @@ const s = StyleSheet.create({
     marginHorizontal: 16, marginBottom: 8, backgroundColor: '#212121',
     borderRadius: 18, borderWidth: 1, borderColor: RAISED, padding: 6,
   },
+  modeDot: { width: 9, height: 9, borderRadius: 5, marginRight: 10 },
   modeRow: {
     flexDirection: 'row', alignItems: 'center',
     paddingHorizontal: 12, paddingVertical: 11, borderRadius: 12,
@@ -2072,16 +2916,20 @@ const s = StyleSheet.create({
   check: { color: TEXT, fontSize: 16, fontWeight: '700' },
 
   // Empty state
-  empty: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 24 },
-  greeting: { color: TEXT, fontSize: 28, fontWeight: '600', textAlign: 'center' },
-  chips: {
-    flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 8, marginTop: 28,
+  empty: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 20 },
+  sparkleLayer: { position: 'absolute', top: 0, fontWeight: '400' },
+  greeting: { color: TEXT, fontSize: 30, fontWeight: '600', textAlign: 'center', marginTop: 14 },
+  greetingSub: { color: FAINT, fontSize: 15, marginTop: 6 },
+  suggestionGrid: {
+    flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 10, marginTop: 28,
   },
-  chip: {
-    borderWidth: 1, borderColor: RAISED, borderRadius: 999,
-    paddingHorizontal: 14, paddingVertical: 9,
+  suggestionCard: {
+    width: '47%', minHeight: 104, backgroundColor: SURFACE,
+    borderWidth: 1, borderColor: RAISED, borderRadius: 24, padding: 14,
   },
-  chipText: { color: MUTED, fontSize: 14 },
+  suggestionIcon: { color: '#8ab4f8', fontSize: 18, marginBottom: 10 },
+  suggestionTitle: { color: TEXT, fontSize: 15, fontWeight: '600', lineHeight: 20 },
+  suggestionHint: { color: FAINT, fontSize: 12, lineHeight: 16, marginTop: 4 },
   emptyNote: {
     color: FAINT, fontSize: 13, lineHeight: 18, textAlign: 'center', marginTop: 28, maxWidth: 300,
   },
@@ -2094,22 +2942,29 @@ const s = StyleSheet.create({
   },
   messageText: { color: TEXT, fontSize: 16, lineHeight: 23 },
   messageTextLarge: { fontSize: 19, lineHeight: 27 },
-  assistantText: { color: TEXT, fontSize: 16, lineHeight: 24, paddingHorizontal: 2 },
+  assistantRow: { paddingRight: 8 },
+  assistantText: { flex: 1, color: TEXT, fontSize: 16, lineHeight: 24 },
   assistantTextLarge: { fontSize: 19, lineHeight: 28 },
 
-  // Composer pill
+  // Composer pill: ONE row, normal pill height when empty/single-line;
+  // the input (flex: 1, capped) is the only thing that can grow it.
   composerWrap: { paddingHorizontal: 12, paddingBottom: Platform.OS === 'ios' ? 26 : 14, paddingTop: 6 },
+  composerWrapKeyboard: { paddingBottom: 8 },
   composer: {
-    flexDirection: 'row', alignItems: 'flex-end', backgroundColor: RAISED,
-    borderRadius: 28, paddingHorizontal: 6, paddingVertical: 5,
+    flexDirection: 'row', alignItems: 'flex-end', gap: 2,
+    minHeight: 54,
+    backgroundColor: '#232427',
+    borderRadius: 27, paddingHorizontal: 6, paddingVertical: 6,
+    borderWidth: 1, borderColor: '#3a3b3e',
   },
   composerBtn: {
-    width: 38, height: 38, borderRadius: 19, alignItems: 'center', justifyContent: 'center',
+    width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center',
   },
   plusIcon: { color: TEXT, fontSize: 26, fontWeight: '300', lineHeight: 30 },
   composerInput: {
-    flex: 1, color: TEXT, fontSize: 16, lineHeight: 21,
-    paddingHorizontal: 6, paddingVertical: 9, maxHeight: 120,
+    flex: 1, flexShrink: 1,
+    color: TEXT, fontSize: 17, lineHeight: 22,
+    paddingHorizontal: 6, paddingVertical: 9, maxHeight: 120, minHeight: 40,
   },
   micWrap: { alignItems: 'center', justifyContent: 'center', width: 20, height: 24 },
   micBody: { width: 8, height: 13, borderRadius: 4, backgroundColor: TEXT },
@@ -2119,12 +2974,76 @@ const s = StyleSheet.create({
     borderBottomLeftRadius: 9, borderBottomRightRadius: 9,
   },
   micStem: { position: 'absolute', bottom: 0, width: 2, height: 5, backgroundColor: TEXT },
+  micDark: { backgroundColor: '#0e0f11' },
+  micArcDark: { borderColor: '#0e0f11' },
+  // Cool mic pill: dark glass, gradient sparkle, red pulse + timer when
+  // recording. Height stays 40 so the composer pill height never grows.
+  micPill: {
+    height: 40, minWidth: 54, borderRadius: 20,
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 5,
+    paddingHorizontal: 10,
+    backgroundColor: 'rgba(23,24,32,0.92)',
+    borderWidth: 1, borderColor: 'rgba(148,163,255,0.38)',
+    shadowColor: '#7c5cff', shadowOpacity: 0.35, shadowRadius: 8,
+    shadowOffset: { width: 0, height: 2 }, elevation: 4,
+    overflow: 'hidden',
+  },
+  micPillRecording: {
+    minWidth: 82,
+    backgroundColor: 'rgba(58,16,22,0.94)',
+    borderColor: 'rgba(248,113,113,0.65)',
+    shadowColor: '#ef4444', shadowOpacity: 0.5,
+  },
+  micPillHighlight: {
+    position: 'absolute', top: 0, left: 10, right: 10, height: 14,
+    borderBottomLeftRadius: 14, borderBottomRightRadius: 14,
+    backgroundColor: 'rgba(255,255,255,0.09)',
+  },
+  recordDotWrap: { width: 14, height: 14, alignItems: 'center', justifyContent: 'center' },
+  recordDotHalo: {
+    position: 'absolute', width: 12, height: 12, borderRadius: 6,
+    backgroundColor: '#ef4444',
+  },
+  recordDot: { width: 9, height: 9, borderRadius: 5, backgroundColor: '#f87171' },
+  recordTimer: {
+    color: '#fecaca', fontSize: 13, fontWeight: '700', lineHeight: 16,
+    fontVariant: ['tabular-nums'],
+  },
+  // Cool voice/send circle: blue→purple→pink gradient + glow/shadow.
+  voiceSendGlow: {
+    width: 42, height: 42, borderRadius: 21,
+    shadowColor: '#a855f7', shadowOpacity: 0.65, shadowRadius: 10,
+    shadowOffset: { width: 0, height: 3 }, elevation: 7,
+  },
+  voiceSendRecording: {
+    borderWidth: 2, borderColor: '#f87171', borderRadius: 21,
+    shadowColor: '#ef4444',
+  },
+  voiceSendCircle: {
+    flex: 1, borderRadius: 21, overflow: 'hidden',
+    backgroundColor: '#2563eb',
+    alignItems: 'center', justifyContent: 'center',
+    borderWidth: 1, borderColor: 'rgba(255,255,255,0.28)',
+  },
+  voiceGradientPurple: {
+    position: 'absolute', width: 38, height: 38, borderRadius: 19,
+    backgroundColor: '#9333ea', opacity: 0.9, top: -8, right: -6,
+  },
+  voiceGradientPink: {
+    position: 'absolute', width: 34, height: 34, borderRadius: 17,
+    backgroundColor: '#ec4899', opacity: 0.9, bottom: -12, right: -8,
+  },
+  voiceGradientShine: {
+    position: 'absolute', top: 2, left: 7, right: 14, height: 13,
+    borderRadius: 8, backgroundColor: 'rgba(255,255,255,0.28)',
+  },
+  coolBtnDisabled: { opacity: 0.45 },
   sendBtn: {
-    width: 36, height: 36, borderRadius: 18, backgroundColor: '#ffffff',
+    width: 42, height: 42, borderRadius: 21, backgroundColor: '#2f6fed',
     alignItems: 'center', justifyContent: 'center',
   },
-  sendBtnOff: { backgroundColor: '#4a4a4a' },
-  sendIcon: { color: '#0d0d0d', fontSize: 19, fontWeight: '800', lineHeight: 22 },
+  sendBtnOff: { backgroundColor: '#3a4a63' },
+  sendIcon: { color: '#ffffff', fontSize: 19, fontWeight: '800', lineHeight: 22 },
   sendIconOff: { color: '#9a9a9a' },
   attachThumb: { width: 200, height: 150, borderRadius: 14, marginBottom: 8, backgroundColor: '#212121' },
   attachLabel: { color: MUTED, fontSize: 13, marginBottom: 4 },
@@ -2166,6 +3085,11 @@ const s = StyleSheet.create({
   plusMenu: {
     marginHorizontal: 16, marginBottom: 8, backgroundColor: '#212121',
     borderRadius: 18, borderWidth: 1, borderColor: RAISED, padding: 6,
+    maxHeight: 460, flexGrow: 0,
+  },
+  plusSection: {
+    color: FAINT, fontSize: 13, fontWeight: '700',
+    marginTop: 10, marginBottom: 2, paddingHorizontal: 12,
   },
   plusRow: { paddingHorizontal: 12, paddingVertical: 11, borderRadius: 12 },
   plusRowText: { color: TEXT, fontSize: 15, fontWeight: '600' },
@@ -2213,11 +3137,11 @@ const s = StyleSheet.create({
 
   // Settings: grouped dark list with rounded cards, icon rows, chevrons
   settingsPage: { paddingHorizontal: 16, paddingTop: 4, paddingBottom: 40 },
-  settingsTitle: { color: TEXT, fontSize: 30, fontWeight: '700', marginBottom: 14 },
+  settingsTitle: { color: TEXT, fontSize: 30, fontWeight: '700' },
   profileHeader: {
     flexDirection: 'row', alignItems: 'center', gap: 14,
     backgroundColor: SURFACE, borderWidth: 1, borderColor: RAISED,
-    borderRadius: 24, padding: 16, marginBottom: 14,
+    borderRadius: 28, padding: 16, marginBottom: 14, marginTop: 14,
   },
   profileAvatar: { width: 58, height: 58, borderRadius: 29, backgroundColor: RAISED },
   profileAvatarFallback: {
@@ -2241,7 +3165,7 @@ const s = StyleSheet.create({
   },
   settingsGroup: {
     backgroundColor: SURFACE, borderWidth: 1, borderColor: RAISED,
-    borderRadius: 24, overflow: 'hidden',
+    borderRadius: 28, overflow: 'hidden',
   },
   settingsRow: {
     flexDirection: 'row', alignItems: 'center', gap: 12,
@@ -2277,16 +3201,48 @@ const s = StyleSheet.create({
   // History drawer
   drawerOverlay: {
     position: 'absolute', top: 0, bottom: 0, left: 0, right: 0, flexDirection: 'row',
+    zIndex: 30, elevation: 30,
   },
-  drawer: { width: '82%', maxWidth: 340, backgroundColor: SURFACE },
+  drawer: { backgroundColor: '#101112', borderTopRightRadius: 28, borderBottomRightRadius: 28, overflow: 'hidden' },
   drawerScrim: { flex: 1, backgroundColor: 'rgba(0,0,0,0.55)' },
   drawerHeader: {
     paddingTop: Platform.OS === 'ios' ? 58 : 36, paddingHorizontal: 16, paddingBottom: 6,
     flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
   },
   drawerTitle: { color: TEXT, fontSize: 19, fontWeight: '700' },
+  drawerWordmark: { color: TEXT, fontSize: 28, fontWeight: '600', letterSpacing: 0.2 },
+  drawerSearchIcon: { color: TEXT, fontSize: 24 },
+  drawerNavRow: {
+    flexDirection: 'row', alignItems: 'center',
+    paddingHorizontal: 14, paddingVertical: 13, borderRadius: 999, marginVertical: 1,
+  },
+  drawerNavIcon: { color: MUTED, fontSize: 18, width: 34, textAlign: 'center', marginRight: 8 },
+  drawerNavText: { color: TEXT, fontSize: 16, fontWeight: '500' },
+  pluginBack: { color: TEXT, fontSize: 16, fontWeight: '600', paddingVertical: 4 },
+  drawerNotebooksRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  drawerAllPill: {
+    paddingHorizontal: 16, paddingVertical: 8, borderRadius: 999,
+    backgroundColor: '#232427', borderWidth: 1, borderColor: '#3a3b3e',
+  },
+  drawerAllPillActive: { backgroundColor: RAISED },
+  drawerAllPillText: { color: TEXT, fontSize: 14, fontWeight: '600' },
+  drawerAvatarFallback: { width: 38, height: 38, borderRadius: 19 },
+  drawerFreePill: {
+    paddingHorizontal: 14, paddingVertical: 7, borderRadius: 999,
+    backgroundColor: '#232427', borderWidth: 1, borderColor: '#3a3b3e',
+  },
+  drawerFreePillText: { color: MUTED, fontSize: 13, fontWeight: '600' },
   drawerScroll: { paddingHorizontal: 12, paddingBottom: 36 },
-  drawerNewChat: { paddingHorizontal: 12, paddingVertical: 13 },
+  drawerBrand: { flexDirection: 'row', alignItems: 'center', gap: 9 },
+  drawerSearch: {
+    flexDirection: 'row', alignItems: 'center', gap: 8,
+    backgroundColor: '#232427', borderRadius: 999,
+    paddingHorizontal: 14, paddingVertical: 2, marginHorizontal: 12, marginBottom: 8,
+  },
+  drawerNewChat: {
+    paddingHorizontal: 14, paddingVertical: 13, borderRadius: 999,
+    backgroundColor: RAISED, marginBottom: 6,
+  },
   drawerNewChatText: { color: TEXT, fontSize: 16, fontWeight: '600' },
   drawerSection: {
     color: FAINT, fontSize: 13, fontWeight: '700',
@@ -2295,7 +3251,7 @@ const s = StyleSheet.create({
   drawerEmpty: { color: MUTED, fontSize: 14, lineHeight: 20, paddingHorizontal: 12 },
   threadRow: {
     flexDirection: 'row', alignItems: 'center',
-    paddingHorizontal: 12, paddingVertical: 11, borderRadius: 12,
+    paddingHorizontal: 14, paddingVertical: 11, borderRadius: 999, marginVertical: 1,
   },
   threadRowActive: { backgroundColor: RAISED },
   threadTitle: { color: TEXT, fontSize: 15, fontWeight: '500' },
@@ -2307,4 +3263,12 @@ const s = StyleSheet.create({
   drawerFoot: {
     color: FAINT, fontSize: 12, lineHeight: 17, paddingHorizontal: 12, marginTop: 24,
   },
+  drawerFooter: {
+    flexDirection: 'row', alignItems: 'center', gap: 6,
+    borderTopWidth: 1, borderTopColor: '#26272a',
+    paddingHorizontal: 12, paddingTop: 8, paddingBottom: Platform.OS === 'ios' ? 28 : 14,
+  },
+  drawerFooterRow: { paddingVertical: 9 },
+  drawerAvatarInitial: { color: TEXT, fontSize: 14, fontWeight: '700' },
+  drawerSettingsIcon: { color: MUTED, fontSize: 20, textAlign: 'center' },
 });
