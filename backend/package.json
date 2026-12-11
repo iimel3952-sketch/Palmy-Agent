@@ -1,0 +1,23 @@
+{
+  "name": "palmy-agent-backend",
+  "private": true,
+  "type": "module",
+  "description": "Palmy Agent Fastify + TypeScript API gateway (app talks here; Python agent in ../agent does the agent work)",
+  "scripts": {
+    "start": "node dist/index.js",
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@fastify/cors": "^11.4.3",
+    "@fastify/rate-limit": "^11.3.0",
+    "better-sqlite3": "^13.2.0",
+    "drizzle-orm": "^0.45.4",
+    "fastify": "^5.12.8"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^26.6.12",
+    "typescript": "~6.0.3"
+  }
+}
