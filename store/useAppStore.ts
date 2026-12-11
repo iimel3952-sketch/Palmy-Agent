@@ -9,9 +9,14 @@ type AppState = {
   // UI state
   tab: Tab;
   setTab: (tab: Tab) => void;
+  drawerOpen: boolean;
+  setDrawerOpen: (drawerOpen: boolean) => void;
   // Selected chat mode (also persisted to SQLite settings on change)
   mode: string;
   setMode: (mode: string) => void;
+  // Current chat thread in the history drawer (persisted to SQLite settings)
+  conversationId: string;
+  setConversationId: (conversationId: string) => void;
   // Draft state (chat composer + coding draft form; saved drafts go to SQLite)
   chatInput: string;
   setChatInput: (chatInput: string) => void;
@@ -29,8 +34,12 @@ type AppState = {
 export const useAppStore = create<AppState>()((set) => ({
   tab: 'Chat',
   setTab: (tab) => set({ tab }),
+  drawerOpen: false,
+  setDrawerOpen: (drawerOpen) => set({ drawerOpen }),
   mode: 'Palmy',
   setMode: (mode) => set({ mode }),
+  conversationId: 'legacy',
+  setConversationId: (conversationId) => set({ conversationId }),
   chatInput: '',
   setChatInput: (chatInput) => set({ chatInput }),
   draftTitle: '',
