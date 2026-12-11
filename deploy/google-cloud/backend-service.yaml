@@ -1,0 +1,59 @@
+# Cloud Run service: Palmy Agent Fastify + TypeScript API gateway.
+# Placeholders PROJECT_ID / REGION / PYTHON_AGENT_URL_VALUE must be
+# replaced with real Console values (the Python service URL from its
+# deploy) before use. This file alone deploys nothing, and public
+# (unauthenticated) access for the iPhone app is a separate IAM grant
+# Ji must approve — see README.md step 10.
+# Apply (only after Ji approves deploy/billing):
+#   gcloud run services replace deploy/google-cloud/backend-service.yaml --region=REGION
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: palmy-agent-backend
+  annotations:
+    run.googleapis.com/ingress: all
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "2"
+    spec:
+      serviceAccountName: palmy-agent-backend@PROJECT_ID.iam.gserviceaccount.com
+      containers:
+        - image: REGION-docker.pkg.dev/PROJECT_ID/palmy-agent/palmy-agent-backend:latest
+          ports:
+            - containerPort: 8080
+          env:
+            - name: HOST
+              value: 0.0.0.0
+            - name: DATABASE_PATH
+              value: /tmp/palmy-agent.db
+            - name: CORS_ORIGINS
+              value: "*"
+            - name: PYTHON_AGENT_URL
+              value: PYTHON_AGENT_URL_VALUE
+            - name: PYTHON_AGENT_AUDIENCE
+              value: PYTHON_AGENT_URL_VALUE
+            - name: AGENT_SHARED_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: agent-shared-token
+                  key: latest
+            - name: LOG_LEVEL
+              value: info
+          resources:
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            periodSeconds: 5
+            failureThreshold: 12
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            periodSeconds: 30

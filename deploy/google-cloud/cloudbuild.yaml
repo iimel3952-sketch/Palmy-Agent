@@ -1,0 +1,28 @@
+# Build + push Palmy Agent images to Artifact Registry. NO deploy step.
+# Running this uses Cloud Build + registry storage and can cost money —
+# Ji approves before anyone runs it. From the repo root:
+#   gcloud builds submit \
+#     --config deploy/google-cloud/cloudbuild.yaml \
+#     --substitutions=_REGION=us-central1,_REPOSITORY=palmy-agent .
+substitutions:
+  _REGION: us-central1
+  _REPOSITORY: palmy-agent
+  _TAG: latest
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - -t
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/palmy-agent-backend:${_TAG}
+      - backend
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - -t
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/palmy-agent-python:${_TAG}
+      - agent
+images:
+  - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/palmy-agent-backend:${_TAG}
+  - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/palmy-agent-python:${_TAG}
+options:
+  logging: GCS_ONLY
