@@ -222,62 +222,167 @@ export async function signOutGitHub(): Promise<void> {
 }
 
 // --- Face ID unlock (passkey-style) ---
+//
+// Expo Go quirk (the bug Ji hit): with disableDeviceFallback:true the
+// native module first checks the *host app's* Info.plist for
+// NSFaceIDUsageDescription. Expo Go does not carry Palmy Agent's usage
+// description, so it returns error "missing_usage_description" instantly
+// without ever showing Face ID. Fix: try biometrics-only first; only if
+// iOS/Expo Go blocks that path, retry with the device-owner policy, which
+// still tries Face ID first and only then offers the iPhone passcode.
+// That fallback is labelled honestly in the UI — never fake Face ID
+// success. A standalone/development build with the usage description in
+// app.json uses Face ID only.
 
 export type FaceUnlockSupport = {
   available: boolean;
   label: string; // "Face ID", "Touch ID", "biometric unlock"
   reason: string | null;
+  detail: string; // plain-words hardware/enrolled/types summary for Settings
 };
 
 export async function faceUnlockSupport(): Promise<FaceUnlockSupport> {
   try {
-    const [hardware, enrolled, types] = await Promise.all([
+    const [hardware, enrolled, types, level] = await Promise.all([
       LocalAuthentication.hasHardwareAsync(),
       LocalAuthentication.isEnrolledAsync(),
       LocalAuthentication.supportedAuthenticationTypesAsync(),
+      LocalAuthentication.getEnrolledLevelAsync().catch(() => null),
     ]);
     const label = types.includes(LocalAuthentication.AuthenticationType.FACIAL_RECOGNITION)
       ? 'Face ID'
       : types.includes(LocalAuthentication.AuthenticationType.FINGERPRINT)
         ? 'Touch ID'
         : 'biometric unlock';
+    const detail =
+      `Hardware: ${hardware ? 'yes' : 'no'} · ${label} set up on this iPhone: ` +
+      `${enrolled ? 'yes' : 'no'} · Types: ${types.length ? types.join(', ') : 'none'}` +
+      (level === null ? '' : ` · Enrolled level: ${level}`);
     if (!hardware) {
-      return { available: false, label, reason: 'No Face ID / biometric hardware found on this device.' };
+      return { available: false, label, detail, reason: 'No Face ID / biometric hardware found on this device.' };
+    }
+    if (!types.length) {
+      return {
+        available: false,
+        label,
+        detail,
+        reason: 'iOS reports no Face ID / Touch ID type for Expo Go on this iPhone. Update Expo Go, check iOS Settings → Face ID & Passcode, then try again.',
+      };
     }
     if (!enrolled) {
       return {
         available: false,
         label,
-        reason: `${label} is not set up on this iPhone yet. Set it up in iOS Settings, then come back.`,
+        detail,
+        reason: `${label} is not set up on this iPhone yet (or Expo Go is not allowed to use it). Set up Face ID in iOS Settings → Face ID & Passcode, allow Expo Go if asked, then come back.`,
       };
     }
-    return { available: true, label, reason: null };
-  } catch {
-    return { available: false, label: 'Face ID', reason: 'Face ID is not available here.' };
+    return { available: true, label, detail, reason: null };
+  } catch (e) {
+    return {
+      available: false,
+      label: 'Face ID',
+      detail: 'Could not check Face ID on this device.',
+      reason: `Face ID check failed${e instanceof Error ? `: ${e.message}` : ''}.`,
+    };
   }
+}
+
+export type FaceAuthResult = {
+  success: boolean;
+  message: string | null;
+  errorCode: string | null;
+  // True when the iPhone-passcode-capable policy had to be used because
+  // Expo Go blocked biometrics-only. iOS still tries Face ID first; the
+  // app cannot tell whether face or passcode unlocked, so it says so.
+  usedPasscodeFallback: boolean;
+};
+
+function plainFaceError(error: string, warning?: string): string {
+  const base = (() => {
+    switch (error) {
+      case 'user_cancel':
+        return 'Face ID was cancelled. The app stays locked.';
+      case 'system_cancel':
+      case 'app_cancel':
+        return 'iOS cancelled the Face ID prompt (app switched or interrupted). The app stays locked — try again.';
+      case 'authentication_failed':
+        return 'Face ID did not recognise the face. The app stays locked — try again, holding the iPhone in front of your face.';
+      case 'lockout':
+        return 'Face ID is locked out after too many tries. Unlock the iPhone with its passcode first, then try again.';
+      case 'not_enrolled':
+        return 'Face ID is not set up on this iPhone. Set it up in iOS Settings → Face ID & Passcode, then try again.';
+      case 'not_available':
+        return 'Face ID is not available to Expo Go on this iPhone right now. Check iOS Settings → Face ID & Passcode and that Expo Go is allowed, then try again.';
+      case 'passcode_not_set':
+        return 'No iPhone passcode is set, so Face ID unlock cannot be used. Set a passcode in iOS Settings first.';
+      case 'user_fallback':
+        return 'You chose the passcode option instead of Face ID. The app stays locked — tap unlock and use Face ID or the passcode prompt.';
+      case 'missing_usage_description':
+        return 'Expo Go blocked Face ID-only unlock (missing Face ID usage description in Expo Go). The app stays locked.';
+      case 'timeout':
+        return 'Face ID timed out. The app stays locked — try again.';
+      default:
+        return 'Face ID did not unlock. The app stays locked — try again.';
+    }
+  })();
+  return `${base} (Error: ${error}${warning ? ` — ${warning}` : ''})`;
 }
 
 export async function authenticateWithFace(
   promptMessage: string,
-): Promise<{ success: boolean; message: string | null }> {
+): Promise<FaceAuthResult> {
   try {
-    const result = await LocalAuthentication.authenticateAsync({
+    const first = await LocalAuthentication.authenticateAsync({
       promptMessage,
       cancelLabel: 'Cancel',
-      // No silent passcode bypass in-app: if Face ID is cancelled or
-      // unavailable the app stays locked with a retry button.
+      // Biometrics only first: no silent passcode bypass when Face ID is
+      // actually available to the app.
       disableDeviceFallback: true,
+      fallbackLabel: '',
     });
-    if (result.success) return { success: true, message: null };
+    if (first.success) {
+      return { success: true, message: null, errorCode: null, usedPasscodeFallback: false };
+    }
+    const firstError = String((first as any).error ?? 'unknown');
+    const warning = (first as any).warning as string | undefined;
+
+    // Only the Expo Go host-app block (or biometrics unavailable to Expo
+    // Go) earns the passcode-capable retry. Cancels/failures stay locked.
+    if (firstError !== 'missing_usage_description' && firstError !== 'not_available') {
+      return {
+        success: false,
+        message: plainFaceError(firstError, warning),
+        errorCode: firstError,
+        usedPasscodeFallback: false,
+      };
+    }
+
+    const second = await LocalAuthentication.authenticateAsync({
+      promptMessage,
+      cancelLabel: 'Cancel',
+      // Needed for it to work in Expo Go: iOS tries Face ID first, then
+      // offers the iPhone passcode. Labelled honestly in the UI.
+      disableDeviceFallback: false,
+      fallbackLabel: 'Use iPhone passcode',
+    });
+    if (second.success) {
+      return { success: true, message: null, errorCode: null, usedPasscodeFallback: true };
+    }
+    const secondError = String((second as any).error ?? 'unknown');
     return {
       success: false,
-      message:
-        result.error === 'user_cancel' || result.error === 'system_cancel'
-          ? 'Face ID was cancelled. The app stays locked.'
-          : 'Face ID did not unlock. The app stays locked — try again.',
+      message: plainFaceError(secondError, (second as any).warning),
+      errorCode: secondError,
+      usedPasscodeFallback: true,
     };
-  } catch {
-    return { success: false, message: 'Face ID is not available. The app stays locked.' };
+  } catch (e) {
+    return {
+      success: false,
+      message: `Face ID is not available. The app stays locked.${e instanceof Error ? ` (${e.message})` : ''}`,
+      errorCode: 'exception',
+      usedPasscodeFallback: false,
+    };
   }
 }
 

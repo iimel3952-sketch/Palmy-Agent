@@ -1,20 +1,23 @@
 import { NativeModules } from 'react-native';
 
-// Live Palmy replies.
+// Live Palmy + Gemini replies.
 //
-// The app never holds an API key. It POSTs the chat to a server-side proxy
-// (server/palmy-proxy.js, mounted by metro.config.js on the same origin
-// Expo Go loaded the bundle from — i.e. the tunnel origin). That proxy runs
-// on the computer hosting `npx expo start` and reuses the server-side
-// Gemini brain/credential there. No key/secret is in this app or the repo.
-//
-// A different proxy can be set in Settings ("Palmy reply server"); leave it
-// blank to auto-derive the tunnel/dev-server origin.
+// The app never holds an API key and talks only to the Fastify +
+// TypeScript backend (backend/, the API gateway). Fastify calls the
+// Python agent service (agent/main.py) for the agent work — replies,
+// voice transcription, attachment reading, WhatsApp preparation/send,
+// coding/task planning. In Expo Go dev, Metro forwards /api/* from the
+// tunnel origin to the backend on the same computer
+// (server/backend-proxy.js), so the auto-derived tunnel origin works; a
+// deployed backend URL can be set in Settings ("Backend API URL") instead.
+// Gemini runs server-side in the Python agent — no key/secret in app/repo.
 
 export type PalmyMessage = { role: 'user' | 'assistant'; content: string };
 export type AttachmentPayload = { name: string; mimeType: string; base64: string };
 
 const CHAT_PATH = '/api/palmy/chat';
+const GEMINI_CHAT_PATH = '/api/gemini/chat';
+export type LiveReplyMode = 'Palmy' | 'Gemini';
 
 // Origin Expo Go loaded this bundle from (the tunnel origin when started
 // with `npx expo start --tunnel`). Returns null in a production build,
@@ -37,7 +40,11 @@ export function resolvePalmyEndpoint(override: string, path: string = CHAT_PATH)
   const trimmed = (override || '').trim().replace(/\/+$/, '');
   if (trimmed) {
     if (!/^https?:\/\//i.test(trimmed)) return null;
-    const base = trimmed.endsWith(CHAT_PATH) ? trimmed.slice(0, -CHAT_PATH.length) : trimmed;
+    const base = trimmed.endsWith(CHAT_PATH)
+      ? trimmed.slice(0, -CHAT_PATH.length)
+      : trimmed.endsWith(GEMINI_CHAT_PATH)
+        ? trimmed.slice(0, -GEMINI_CHAT_PATH.length)
+        : trimmed;
     return `${base}${path}`;
   }
   const origin = derivedServerOrigin();
@@ -46,15 +53,19 @@ export function resolvePalmyEndpoint(override: string, path: string = CHAT_PATH)
 
 export class PalmyReplyError extends Error {}
 
-export async function fetchPalmyReply(
+async function fetchLiveReply(
+  replyMode: LiveReplyMode,
   messages: PalmyMessage[],
   endpointOverride: string,
   attachment?: AttachmentPayload | null,
 ): Promise<string> {
-  const endpoint = resolvePalmyEndpoint(endpointOverride);
+  const endpoint = resolvePalmyEndpoint(
+    endpointOverride,
+    replyMode === 'Gemini' ? GEMINI_CHAT_PATH : CHAT_PATH,
+  );
   if (!endpoint) {
     throw new PalmyReplyError(
-      'No Palmy reply server found. Start the app from the Expo tunnel, or set a reply server in Settings. Your message is saved on this iPhone — tap Retry once the server is reachable.',
+      `No ${replyMode} reply server found. Start the app from the Expo tunnel, or set a reply server in Settings. Your message is saved on this iPhone — tap Retry once the server is reachable.`,
     );
   }
 
@@ -72,8 +83,8 @@ export async function fetchPalmyReply(
     const aborted = e instanceof Error && e.name === 'AbortError';
     throw new PalmyReplyError(
       aborted
-        ? 'Palmy took too long to reply. Your message is saved — tap Retry.'
-        : `Could not reach the Palmy reply server (${endpoint}). Is the Expo tunnel still running? Your message is saved — tap Retry.`,
+        ? `${replyMode} took too long to reply. Your message is saved — tap Retry.`
+        : `Could not reach the Palmy backend (${endpoint}) for ${replyMode}. Are the Python agent (npm run agent), backend (npm run backend), and Expo tunnel still running? Your message is saved — tap Retry.`,
     );
   } finally {
     clearTimeout(timer);
@@ -84,10 +95,28 @@ export async function fetchPalmyReply(
     const detail =
       data && typeof data.error === 'string' && data.error.trim()
         ? data.error.trim()
-        : `Reply server answered HTTP ${res.status}.`;
+        : `Backend answered HTTP ${res.status}.`;
     throw new PalmyReplyError(`${detail} Your message is saved — tap Retry.`);
   }
   return data.reply.trim();
+}
+
+export async function fetchPalmyReply(
+  messages: PalmyMessage[],
+  endpointOverride: string,
+  attachment?: AttachmentPayload | null,
+): Promise<string> {
+  return fetchLiveReply('Palmy', messages, endpointOverride, attachment);
+}
+
+// Gemini mode: live replies through the same server-side backend/proxy and
+// existing server-side Gemini credential/model. No API key in the app.
+export async function fetchGeminiReply(
+  messages: PalmyMessage[],
+  endpointOverride: string,
+  attachment?: AttachmentPayload | null,
+): Promise<string> {
+  return fetchLiveReply('Gemini', messages, endpointOverride, attachment);
 }
 
 async function postJson(path: string, override: string, payload: unknown, timeoutMs: number): Promise<any> {
@@ -112,7 +141,7 @@ async function postJson(path: string, override: string, payload: unknown, timeou
     throw new PalmyReplyError(
       aborted
         ? 'The Palmy server took too long. Try again.'
-        : `Could not reach the Palmy server (${endpoint}). Is the Expo tunnel still running?`,
+        : `Could not reach the Palmy backend (${endpoint}). Are the Python agent (npm run agent), backend (npm run backend), and Expo tunnel still running?`,
     );
   } finally {
     clearTimeout(timer);
@@ -151,4 +180,26 @@ export async function sendWhatsAppMessage(
   return typeof data.detail === 'string' && data.detail.trim()
     ? data.detail.trim()
     : 'Sent on WhatsApp via Palmy Agent.';
+}
+
+// Backend health check for Settings: real GET /api/health, plain-words result.
+export async function checkBackendHealth(endpointOverride: string): Promise<string> {
+  const endpoint = resolvePalmyEndpoint(endpointOverride, '/api/health');
+  if (!endpoint) return 'No backend found. Start the app from the Expo tunnel, or set a backend URL above.';
+  try {
+    const res = await fetch(endpoint, { headers: { Accept: 'application/json' } });
+    const data: any = await res.json().catch(() => null);
+    if (!res.ok || !data?.ok) {
+      return `Backend answered HTTP ${res.status}${data?.error ? `: ${data.error}` : ''}. Are npm run agent and npm run backend running?`;
+    }
+    const c = data.connections ?? {};
+    const on = (v: unknown) => (v ? 'connected' : 'not connected');
+    const pythonOk = data.pythonAgent?.ok ?? c.pythonAgent;
+    const pythonText = pythonOk
+      ? 'Python agent: connected'
+      : 'Python agent: NOT connected (run npm run agent)';
+    return `Backend OK. Fastify (${data.language ?? 'TypeScript'}): connected · ${pythonText} · Palmy: ${on(c.palmy)} · Gemini: ${on(c.gemini)} · WhatsApp: ${on(c.whatsapp)} · Voice: ${on(c.voiceTranscription)} · ChatGPT/Grok/Outlook/TestFlight: not connected.`;
+  } catch {
+    return `Could not reach the backend (${endpoint}). Run npm run agent and npm run backend on the computer, keep the Expo tunnel running, then try again.`;
+  }
 }
