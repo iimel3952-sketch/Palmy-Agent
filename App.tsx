@@ -36,16 +36,28 @@ import {
   faceUnlockSupport,
   FaceUnlockMethod,
   FaceUnlockSupport,
+  forgotPassword,
   GITHUB_DEVICE_URL,
   GitHubProfile,
+  GOOGLE_ANDROID_CLIENT_ID,
+  GOOGLE_IOS_CLIENT_ID,
+  GOOGLE_SETUP_MESSAGE,
+  GOOGLE_WEB_CLIENT_ID,
+  loadSavedPalmyAccount,
+  logInWithEmail,
+  logInWithGoogleIdToken,
   isExpoGo,
   loadFaceUnlockState,
   loadSavedGitHubToken,
   pollGitHubDeviceFlow,
+  PalmyAccount,
   restoreGitHubSignIn,
   saveFaceUnlockEnabled,
   signOutGitHub,
+  signOutPalmyAccount,
+  signUpWithEmail,
   startGitHubDeviceFlow,
+  verifySavedGitHubSignIn,
 } from './lib/auth';
 import {
   AttachmentPayload,
@@ -81,8 +93,20 @@ import {
   useAudioRecorder,
 } from 'expo-audio';
 import { File } from 'expo-file-system';
+import * as Google from 'expo-auth-session/providers/google';
+import * as WebBrowser from 'expo-web-browser';
 
-// Palmy Agent — ChatGPT + Gemini together: ChatGPT-style near-black home,
+WebBrowser.maybeCompleteAuthSession();
+
+// Palmy Agent — Ji 2026-12-11 photos: drawer like ChatGPT photo 3 (black,
+// Palmy + round search, Images/Scheduled/Library/Customize/Remote/Explore,
+// divider, history titles only, See all..., blue Chat pill + profile circle;
+// Plugin lives in Explore + composer + menu), home like Gemini photo 4
+// (black to dark-blue gradient bottom, round menu, Auto/mode selector,
+// new-chat circle, honest Free pill, profile avatar, gradient sparkle,
+// 'What can I help with, Ji?', suggestion list rows, More ideas,
+// Chat/Task toggle, blue pill composer, mic + Speak). Palmy branding only.
+// Earlier: ChatGPT + Gemini together: ChatGPT-style near-black home,
 // minimal top bar, history drawer, gray user bubbles and pill composer,
 // blended with Gemini-style gradient sparkle accent, suggestion cards,
 // rounded drawer rows and grouped rounded Settings cards. Palmy branding
@@ -93,8 +117,11 @@ import { File } from 'expo-file-system';
 // (Fastify + TypeScript; Metro only forwards /api/* to it in Expo Go dev).
 // No API key in the app. Photo/file attach and
 // voice input are real (pickers + recorder in Expo Go; voice transcribed
-// server-side). WhatsApp mode sends through the approved Palmy Agent
-// WhatsApp route on the server, after Ji confirms. Gemini mode uses the
+// server-side). WhatsApp mode sends directly through the approved Palmy
+// Agent WhatsApp route on the server when Ji taps send — no confirmation
+// popup (Ji, 2026-12-10: "I don't want to see this thing"); a cool inline
+// gradient-sparkle Sending… / Sent to you on WhatsApp state shows in chat,
+// with Retry on failure. Gemini mode uses the
 // same server-side Gemini credential/model — no API key in the app.
 // Grok mode uses xAI server-side (XAI_API_KEY in the server environment
 // only); until Ji adds that key it honestly says not connected.
@@ -137,7 +164,7 @@ const MODES = ['Palmy', 'WhatsApp', 'ChatGPT', 'Grok', 'Gemini'];
 type LiveMode = 'Palmy' | 'Gemini' | 'Grok';
 const MODE_HINTS: Record<string, string> = {
   Palmy: 'Live replies · attach + voice work',
-  WhatsApp: 'Live via Palmy Agent WhatsApp — asks before sending',
+  WhatsApp: 'Live via Palmy Agent WhatsApp — sends directly, no popup',
   ChatGPT: 'Not connected yet — saved locally only',
   Grok: 'Live Grok replies once XAI_API_KEY is set on the server · PNG/JPEG + text attach',
   Gemini: 'Live Gemini replies · attach + voice work',
@@ -148,6 +175,18 @@ const SUGGESTIONS = [
   { icon: '◎', title: 'What can you do?', hint: 'See Palmy Agent features' },
   { icon: '▶', title: 'Plan a truck video', hint: 'Ideas, script, and shots' },
   { icon: '✉', title: 'Check my Outlook', hint: 'Plugin → Outlook' },
+];
+const MORE_SUGGESTIONS = [
+  { icon: '♫', title: 'Write a Texas country song idea', hint: 'Hook, verse, and chorus' },
+  { icon: '▤', title: 'Plan my collectibles scan', hint: 'Cards, Lego, and deals to check' },
+  { icon: '✎', title: 'Help me study', hint: 'Explain it step by step' },
+  { icon: '</>', title: 'Start a coding draft', hint: 'Plugin → Coding' },
+];
+const TASK_SUGGESTIONS = [
+  { icon: '✓', title: 'Make a to-do list for today', hint: 'Task' },
+  { icon: '▶', title: 'Plan the next truck video shoot', hint: 'Task' },
+  { icon: '✉', title: 'Check my Outlook', hint: 'Plugin → Outlook' },
+  { icon: '✦', title: 'Build a website for me', hint: 'Task' },
 ];
 const MODE_ACCENTS: Record<string, string> = {
   Palmy: '#8ab4f8', WhatsApp: '#25d366', ChatGPT: '#ececec',
@@ -184,7 +223,7 @@ function guessMime(name: string, fallback: string): string {
 }
 type Draft = typeof codingDrafts.$inferSelect;
 type Thread = { id: string; mode: string; title: string; updatedAt: number; hasImage: boolean; hasAttachment: boolean };
-type DrawerFilter = 'All' | 'Library' | 'Images' | 'Scheduled' | 'Students' | 'Notebooks';
+type DrawerFilter = 'All' | 'Images' | 'Scheduled' | 'Library';
 
 function MenuIcon() {
   return (
@@ -334,12 +373,19 @@ function CoolVoiceSendButton({
           { transform: [{ scale }] },
         ]}
       >
-        <View style={s.voiceSendCircle}>
-          <View style={s.voiceGradientPurple} pointerEvents="none" />
-          <View style={s.voiceGradientPink} pointerEvents="none" />
-          <View style={s.voiceGradientShine} pointerEvents="none" />
-          {hasContent ? <Text style={s.sendIcon}>↑</Text> : <MicIcon />}
-        </View>
+        {hasContent ? (
+          <View style={s.voiceSendCircle}>
+            <View style={s.voiceGradientPurple} pointerEvents="none" />
+            <View style={s.voiceGradientPink} pointerEvents="none" />
+            <View style={s.voiceGradientShine} pointerEvents="none" />
+            <Text style={s.sendIcon}>↑</Text>
+          </View>
+        ) : (
+          <View style={[s.speakPill, recording && s.speakPillRecording]}>
+            <Text style={s.speakWave}>{recording ? '●' : '𝄜'}</Text>
+            <Text style={s.speakText}>{recording ? 'Stop' : 'Speak'}</Text>
+          </View>
+        )}
       </Animated.View>
     </Pressable>
   );
@@ -350,6 +396,47 @@ function threadGroup(updatedAt: number): string {
   if (updatedAt >= startOfToday.getTime()) return 'Today';
   if (updatedAt >= startOfToday.getTime() - 6 * 24 * 60 * 60 * 1000) return 'Previous 7 days';
   return 'Older';
+}
+
+
+// Continue with Google (real Google OAuth via expo-auth-session).
+function GoogleSignInButton({
+  onIdToken, onError, disabled,
+}: {
+  onIdToken: (idToken: string) => void;
+  onError: (message: string) => void;
+  disabled?: boolean;
+}) {
+  const [request, response, promptAsync] = Google.useAuthRequest({
+    iosClientId: GOOGLE_IOS_CLIENT_ID || undefined,
+    androidClientId: GOOGLE_ANDROID_CLIENT_ID || undefined,
+    webClientId: GOOGLE_WEB_CLIENT_ID || undefined,
+    scopes: ['openid', 'profile', 'email'],
+  });
+  const handled = useRef<string | null>(null);
+  useEffect(() => {
+    if (!response || handled.current === JSON.stringify(response)) return;
+    handled.current = JSON.stringify(response);
+    if (response.type === 'success') {
+      const idToken = response.params?.id_token || response.authentication?.idToken;
+      if (idToken) onIdToken(idToken);
+      else onError('Google approved, but no ID token came back. Tap Continue with Google and try again.');
+    } else if (response.type === 'error') {
+      onError(`Google sign-in hit a problem${response.error?.message ? `: ${response.error.message}` : ''}. Nothing was saved.`);
+    } else if (response.type === 'dismiss' || response.type === 'cancel') {
+      onError('Google sign-in was cancelled. Nothing was saved.');
+    }
+  }, [response, onIdToken, onError]);
+  return (
+    <Pressable
+      style={s.secondaryBtn}
+      disabled={disabled || !request}
+      accessibilityLabel="Continue with Google"
+      onPress={() => { promptAsync().catch(() => onError('Google sign-in could not open. Nothing was saved.')); }}
+    >
+      <Text style={s.secondaryBtnText}>G  Continue with Google</Text>
+    </Pressable>
+  );
 }
 
 export default function App() {
@@ -368,12 +455,27 @@ export default function App() {
   const [liveTypingMode, setLiveTypingMode] = useState<LiveMode | null>(null);
   const palmyTyping = liveTypingMode !== null;
   const [liveError, setLiveError] = useState<{ mode: LiveMode; message: string } | null>(null);
+  // WhatsApp inline send state (no confirmation popup): gradient sparkle
+  // Sending… → Sent to you on WhatsApp, or failed with Retry. Scoped to
+  // the conversation it was sent from.
+  const [whatsappStatus, setWhatsappStatus] = useState<{
+    status: 'sending' | 'sent' | 'failed';
+    message: string;
+    conversationId: string;
+    body: string;
+    attachment: Attachment | null;
+  } | null>(null);
+  const whatsappSending = whatsappStatus?.status === 'sending';
   const [palmyEndpoint, setPalmyEndpoint] = useState('');
   // Settings screen: search text, which detail panel is expanded, and the
   // larger-text display option (persisted in SQLite settings).
   const [drawerQuery, setDrawerQuery] = useState('');
   const [drawerFilter, setDrawerFilter] = useState<DrawerFilter>('All');
   const [drawerSearchOpen, setDrawerSearchOpen] = useState(false);
+  const [drawerShowAll, setDrawerShowAll] = useState(false);
+  const [drawerExploreOpen, setDrawerExploreOpen] = useState(false);
+  const [homeMoreIdeas, setHomeMoreIdeas] = useState(false);
+  const [homeKind, setHomeKind] = useState<'Chat' | 'Task'>('Chat');
   const [topMenuOpen, setTopMenuOpen] = useState(false);
   // Plugin → Outlook (real status through backend/Python agent/Wally route)
   const [outlookStatus, setOutlookStatus] = useState<OutlookStatus | null>(null);
@@ -514,6 +616,17 @@ export default function App() {
   const [githubNote, setGithubNote] = useState<string | null>(null);
   const [device, setDevice] = useState<DeviceCode | null>(null);
   const [signingIn, setSigningIn] = useState(false);
+  // Palmy account (email sign-up/login + Google): saved session restored
+  // on launch; login screen shows when no account/GitHub login is saved.
+  const [account, setAccount] = useState<PalmyAccount | null>(null);
+  const [accountNote, setAccountNote] = useState<string | null>(null);
+  const [accountBusy, setAccountBusy] = useState(false);
+  const [showLogin, setShowLogin] = useState(false);
+  const [loginMode, setLoginMode] = useState<'menu' | 'email' | 'signup'>('menu');
+  const [authName, setAuthName] = useState('');
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authConfirm, setAuthConfirm] = useState('');
   const pollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pollDeadline = useRef(0);
   // Set when a widget deep link (palmy-agent://…) has routed the app, so the
@@ -527,6 +640,9 @@ export default function App() {
   const [locked, setLocked] = useState(false);
   const [lockNote, setLockNote] = useState<string | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  // True only after Ji taps Sign out in this session, so the SQLite
+  // profile backup below can never resurrect a login he just removed.
+  const signedOutRef = useRef(false);
   const authenticating = useRef(false);
   const faceEnabledRef = useRef(false);
   faceEnabledRef.current = faceEnabled;
@@ -551,35 +667,93 @@ export default function App() {
     }
   }, []);
 
-  // On launch: restore saved GitHub sign-in + Face ID setting. If Face ID
-  // unlock is on, the app starts locked and prompts right away.
+  // Login persistence (Ji, 2026-12-11): on launch, load the saved login
+  // from this iPhone BEFORE showing any login screen — brief loading,
+  // then straight to chat signed in. No network wait, and the saved
+  // login is never cleared here: Ji stays signed in across close /
+  // reopen / Expo reload until he taps Sign out. The token is checked
+  // with GitHub afterwards in the background; even a rejected token
+  // keeps the saved account (reported honestly, not erased). If Expo Go
+  // dropped SecureStore, the non-secret profile backed up in SQLite
+  // restores the account. Face ID/passcode unlock never clears login.
   useEffect(() => {
     (async () => {
-      const [restore, faceState, support] = await Promise.all([
-        restoreGitHubSignIn(),
-        loadFaceUnlockState(),
-        faceUnlockSupport(),
-      ]);
-      const faceOn = faceState.enabled;
-      if (restore.status === 'signed-in') {
-        setGithubProfile(restore.profile);
-        setGithubNote(
-          restore.verified
-            ? 'Signed in and saved on this iPhone — you stay signed in when you close and reopen the app.'
-            : 'Signed in (saved on this iPhone). Could not re-check with GitHub just now — no connection?',
-        );
-      } else if (restore.status === 'expired') {
-        setGithubNote('Your saved GitHub sign-in expired or was revoked. Sign in again.');
+      let faceOn = false;
+      try {
+        const [restore, faceState, support, savedAccount] = await Promise.all([
+          restoreGitHubSignIn(),
+          loadFaceUnlockState(),
+          faceUnlockSupport(),
+          loadSavedPalmyAccount(),
+        ]);
+        if (savedAccount) {
+          setAccount(savedAccount.account);
+          setAccountNote(
+            `Signed in as ${savedAccount.account.name} (${savedAccount.account.email}) ` +
+            `with ${savedAccount.account.method === 'google' ? 'Google' : 'email'} — saved on ` +
+            'this iPhone. Close and reopen the app and you stay signed in; only Sign out removes it.',
+          );
+        } else if (restore.status !== 'signed-in') {
+          // No saved login of any kind: show the login screen first
+          // (Continue without account is always there — never trapped).
+          setShowLogin(true);
+        }
+        faceOn = faceState.enabled;
+        if (restore.status === 'signed-in') {
+          setGithubProfile(restore.profile);
+          setGithubNote(
+            restore.tokenSaved
+              ? `Signed in as @${restore.profile.login} — saved on this iPhone. Close and reopen the app and you stay signed in; only Sign out removes it.`
+              : `Signed in as @${restore.profile.login} — saved account restored. The GitHub token was not in secure storage, so GitHub/Outlook actions may ask you to sign in again; your saved account stays until you tap Sign out.`,
+          );
+          persistGithubProfileBackup(restore.profile).catch(() => {});
+        } else {
+          // SecureStore had nothing (e.g. Expo Go dropped it): restore
+          // the saved account from the SQLite profile backup.
+          try {
+            const rows = await db.select().from(settings)
+              .where(eq(settings.key, 'githubProfile'));
+            const backup = rows[0] ? JSON.parse(rows[0].value) : null;
+            if (backup?.login && !signedOutRef.current) {
+              setGithubProfile(backup);
+              setGithubNote(
+                `Signed in as @${backup.login} — saved account restored on this iPhone. Close and reopen the app and you stay signed in; only Sign out removes it.`,
+              );
+            }
+          } catch {
+            // Database not migrated yet: load() below retries the backup.
+          }
+        }
+        setFaceSupport(support);
+        setFaceEnabled(faceOn);
+        setFaceMethod(faceState.method);
+      } catch {
+        // Never trap Ji on the loading screen because restore hiccuped.
+      } finally {
+        setAuthReady(true);
+        if (faceOn) {
+          setLocked(true);
+          unlockWithFace();
+        }
       }
-      setFaceSupport(support);
-      setFaceEnabled(faceOn);
-      setFaceMethod(faceState.method);
-      setAuthReady(true);
-      if (faceOn) {
-        setLocked(true);
-        unlockWithFace();
-      }
+      // Background token check — updates the saved profile if GitHub
+      // confirms it, reports a rejected token, never logs Ji out.
+      verifySavedGitHubSignIn()
+        .then((v) => {
+          if (signedOutRef.current) return;
+          if (v.status === 'verified') {
+            setGithubProfile(v.profile);
+            persistGithubProfileBackup(v.profile).catch(() => {});
+          } else if (v.status === 'rejected') {
+            setGithubNote(
+              `Signed in as @${v.profile.login} — saved account kept on this iPhone. GitHub no longer accepts the saved token, so GitHub/Outlook actions need a fresh sign-in (Sign out, then Sign in with GitHub). You stay signed in in the app until you tap Sign out.`,
+            );
+          }
+        })
+        .catch(() => {});
     })();
+    // persistGithubProfileBackup is a stable local helper (db only).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [unlockWithFace]);
 
   // Returning to the app re-locks it when Face ID unlock is on. The Face ID
@@ -601,6 +775,19 @@ export default function App() {
   useEffect(() => () => {
     if (pollTimer.current) clearTimeout(pollTimer.current);
   }, []);
+
+  // Non-secret profile backup in SQLite (login + name + avatar only —
+  // the token stays in SecureStore). This is what restores the saved
+  // account if Expo Go ever drops SecureStore between sessions.
+  async function persistGithubProfileBackup(profile: GitHubProfile | null) {
+    if (profile) {
+      const value = JSON.stringify(profile);
+      await db.insert(settings).values({ key: 'githubProfile', value })
+        .onConflictDoUpdate({ target: settings.key, set: { value } });
+    } else {
+      await db.delete(settings).where(eq(settings.key, 'githubProfile'));
+    }
+  }
 
   async function beginGitHubSignIn() {
     if (signingIn) return;
@@ -635,7 +822,10 @@ export default function App() {
       } else if (result.status === 'authorized') {
         setSigningIn(false);
         setDevice(null);
+        signedOutRef.current = false;
+        setShowLogin(false);
         setGithubProfile(result.profile);
+        persistGithubProfileBackup(result.profile).catch(() => {});
         setGithubNote(
           `Signed in as @${result.profile.login}. Saved on this iPhone — close and reopen the app and you stay signed in.`,
         );
@@ -667,12 +857,113 @@ export default function App() {
         text: 'Sign out',
         style: 'destructive',
         onPress: async () => {
+          signedOutRef.current = true;
           await signOutGitHub();
+          await persistGithubProfileBackup(null).catch(() => {});
           setGithubProfile(null);
           setGithubNote('Signed out. The saved sign-in was removed from this iPhone.');
         },
       },
     ]);
+  }
+
+
+  // --- Palmy account handlers (email / Google) ---
+  const googleConfigured = Platform.OS === 'ios'
+    ? !!GOOGLE_IOS_CLIENT_ID
+    : Platform.OS === 'android'
+      ? !!GOOGLE_ANDROID_CLIENT_ID
+      : !!GOOGLE_WEB_CLIENT_ID;
+
+  function accountSignedIn(a: PalmyAccount) {
+    setAccount(a);
+    setShowLogin(false);
+    setAuthPassword('');
+    setAuthConfirm('');
+    if (a.name.trim()) setName(a.name.trim());
+    setAccountNote(
+      `Signed in as ${a.name} (${a.email}) with ${a.method === 'google' ? 'Google' : 'email'}. ` +
+      'Saved on this iPhone — close and reopen the app and you stay signed in.',
+    );
+  }
+
+  async function submitEmailAuth() {
+    if (accountBusy) return;
+    const email = authEmail.trim();
+    if (loginMode === 'signup') {
+      if (!authName.trim()) { setAccountNote('Enter your name to create an account.'); return; }
+      if (authPassword.length < 8) { setAccountNote('Password must be at least 8 characters.'); return; }
+      if (authPassword !== authConfirm) { setAccountNote('Passwords do not match. Type the same password twice.'); return; }
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      setAccountNote('Enter a valid email address.');
+      return;
+    }
+    if (!authPassword) { setAccountNote('Enter your password.'); return; }
+    setAccountBusy(true);
+    setAccountNote(null);
+    try {
+      const a = loginMode === 'signup'
+        ? await signUpWithEmail(palmyEndpoint, authName, email, authPassword)
+        : await logInWithEmail(palmyEndpoint, email, authPassword);
+      accountSignedIn(a);
+    } catch (e) {
+      setAccountNote(e instanceof Error ? e.message : 'Login failed. Nothing was saved.');
+    } finally {
+      setAccountBusy(false);
+    }
+  }
+
+  const handleGoogleIdToken = useCallback(async (idToken: string) => {
+    setAccountBusy(true);
+    setAccountNote(null);
+    try {
+      accountSignedIn(await logInWithGoogleIdToken(palmyEndpoint, idToken));
+    } catch (e) {
+      setAccountNote(e instanceof Error ? e.message : 'Google sign-in failed. Nothing was saved.');
+    } finally {
+      setAccountBusy(false);
+    }
+    // palmyEndpoint is read fresh on each Google sign-in.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [palmyEndpoint]);
+
+  const handleGoogleError = useCallback((message: string) => {
+    setAccountNote(message);
+  }, []);
+
+  async function submitForgotPassword() {
+    if (!authEmail.trim()) {
+      setAccountNote('Enter the email you signed up with first, then tap Forgot password.');
+      return;
+    }
+    setAccountBusy(true);
+    try {
+      setAccountNote(await forgotPassword(palmyEndpoint, authEmail));
+    } catch (e) {
+      setAccountNote(e instanceof Error ? e.message : 'Forgot password hit a problem.');
+    } finally {
+      setAccountBusy(false);
+    }
+  }
+
+  function confirmAccountSignOut() {
+    Alert.alert(
+      'Sign out?',
+      'This removes the saved email/Google login from this iPhone. Your chats and GitHub sign-in stay.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Sign out',
+          style: 'destructive',
+          onPress: async () => {
+            await signOutPalmyAccount(palmyEndpoint);
+            setAccount(null);
+            setAccountNote('Signed out. The saved login was removed from this iPhone.');
+          },
+        },
+      ],
+    );
   }
 
   async function toggleFaceUnlock(on: boolean) {
@@ -727,6 +1018,14 @@ export default function App() {
       if (r.key === 'conversationId' && !deepLinkApplied.current) setConversationId(r.value);
       if (r.key === 'palmyEndpoint') setPalmyEndpoint(r.value);
       if (r.key === 'largeText') setLargeText(r.value === 'true');
+      if (r.key === 'githubProfile' && !signedOutRef.current) {
+        try {
+          const backup = JSON.parse(r.value);
+          if (backup?.login) { setGithubProfile((prev) => prev ?? backup); setShowLogin(false); }
+        } catch {
+          // Ignore a corrupt backup row; SecureStore restore already ran.
+        }
+      }
     });
   }, [success, setName, setApproval, setMode, setConversationId]);
 
@@ -1134,22 +1433,63 @@ export default function App() {
   }
 
   function send(text?: string) {
-    const body = (text ?? input).trim();
+    const rawBody = (text ?? input).trim();
+    const body = homeKind === 'Task' && rawBody && !/^task:/i.test(rawBody)
+      ? `Task: ${rawBody}` : rawBody;
     const att = text ? null : attachment;
-    if ((!body && !att) || palmyTyping || recording || transcribing) return;
-    if (mode === 'WhatsApp') {
-      // Ji approval before every WhatsApp send.
-      Alert.alert(
-        'Send on WhatsApp?',
-        `This sends your message to you on WhatsApp via Palmy Agent (approved route).${att ? ` The attachment (${att.name}) stays on this iPhone only — WhatsApp mode sends text only.` : ''}`,
-        [
-          { text: 'Cancel', style: 'cancel' },
-          { text: 'Send', onPress: () => { void doSend(body, att); } },
-        ],
-      );
-      return;
-    }
+    if ((!body && !att) || palmyTyping || whatsappSending || recording || transcribing) return;
+    // WhatsApp mode sends directly when Ji taps send — no confirmation
+    // popup. The inline Sending… / Sent state below shows the result.
     void doSend(body, att);
+  }
+
+  // Direct WhatsApp send through the approved Palmy Agent route, with the
+  // cool inline state. Retry reuses this without duplicating the saved
+  // user message.
+  async function sendWhatsAppDirect(
+    body: string,
+    att: Attachment | null,
+    threadId: string,
+  ) {
+    setWhatsappStatus({
+      status: 'sending',
+      message: 'Sending… to you on WhatsApp',
+      conversationId: threadId,
+      body,
+      attachment: att,
+    });
+    requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: true }));
+    try {
+      await sendWhatsAppMessage(
+        body || `(attachment only: ${att?.name ?? 'file'})`,
+        palmyEndpoint,
+      );
+      setWhatsappStatus({
+        status: 'sent',
+        message: `Sent to you on WhatsApp${att ? ` · Attachment ${att.name} stayed on this iPhone only (text only)` : ''}`,
+        conversationId: threadId,
+        body,
+        attachment: att,
+      });
+    } catch (e) {
+      setWhatsappStatus({
+        status: 'failed',
+        message: e instanceof Error
+          ? `WhatsApp send failed: ${e.message} Your message is saved on this iPhone.`
+          : 'WhatsApp send failed. Your message is saved on this iPhone.',
+        conversationId: threadId,
+        body,
+        attachment: att,
+      });
+    } finally {
+      requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: true }));
+    }
+  }
+
+  async function retryWhatsApp() {
+    const failed = whatsappStatus;
+    if (!failed || failed.status !== 'failed' || whatsappSending) return;
+    await sendWhatsAppDirect(failed.body, failed.attachment, failed.conversationId);
   }
 
   async function doSend(body: string, att: Attachment | null) {
@@ -1175,20 +1515,12 @@ export default function App() {
       await requestLiveReply(mode, body, conversationId, att);
       return;
     }
-    let reply: string;
     if (mode === 'WhatsApp') {
-      try {
-        const detail = await sendWhatsAppMessage(
-          body || `(attachment only: ${att?.name ?? 'file'})`,
-          palmyEndpoint,
-        );
-        reply = `${detail}${att ? ` Attachment ${att.name} was saved on this iPhone only — it was not sent on WhatsApp.` : ''}`;
-      } catch (e) {
-        reply = e instanceof Error
-          ? `WhatsApp send failed: ${e.message} Your message is saved on this iPhone.`
-          : 'WhatsApp send failed. Your message is saved on this iPhone.';
-      }
-    } else {
+      await sendWhatsAppDirect(body, att, conversationId);
+      return;
+    }
+    let reply: string;
+    {
       reply = NOT_CONNECTED_REASON[mode]
         ?? `${mode} is not connected yet in this app. Your message was saved locally only — nothing was sent.`;
       if (att) reply += ` Attachment ${att.name} was saved on this iPhone only — not uploaded anywhere.`;
@@ -1278,6 +1610,161 @@ export default function App() {
 
   function renderGitHubCard() {
     return <View style={s.card}>{renderGitHubContent()}</View>;
+  }
+
+
+  // Login / sign-up (Ji: "Add email login and sign up and google").
+  // Same content on the login screen and in Settings → Account.
+  function renderAccountContent() {
+    if (account) {
+      return (
+        <>
+          <Text style={s.cardTitle}>{account.name}</Text>
+          <Text style={s.threadHint}>
+            {account.email} · signed in with {account.method === 'google' ? 'Google' : 'email'} · saved on this iPhone
+          </Text>
+          {!!accountNote && <Text style={s.sub}>{accountNote}</Text>}
+          <Pressable style={s.secondaryBtn} onPress={confirmAccountSignOut} accessibilityLabel="Sign out">
+            <Text style={s.secondaryBtnText}>Sign out</Text>
+          </Pressable>
+        </>
+      );
+    }
+    return (
+      <>
+        {googleConfigured ? (
+          <GoogleSignInButton
+            onIdToken={handleGoogleIdToken}
+            onError={handleGoogleError}
+            disabled={accountBusy}
+          />
+        ) : (
+          <Pressable
+            style={s.secondaryBtn}
+            accessibilityLabel="Continue with Google"
+            onPress={() => setAccountNote(GOOGLE_SETUP_MESSAGE)}
+          >
+            <Text style={s.secondaryBtnText}>G  Continue with Google</Text>
+          </Pressable>
+        )}
+        {loginMode === 'menu' && (
+          <>
+            <Pressable
+              style={s.primaryBtn}
+              accessibilityLabel="Email login"
+              onPress={() => { setLoginMode('email'); setAccountNote(null); }}
+            >
+              <Text style={s.primaryBtnText}>Email login</Text>
+            </Pressable>
+            <Pressable
+              style={s.secondaryBtn}
+              accessibilityLabel="Create account, sign up"
+              onPress={() => { setLoginMode('signup'); setAccountNote(null); }}
+            >
+              <Text style={s.secondaryBtnText}>Create account / Sign up</Text>
+            </Pressable>
+          </>
+        )}
+        {loginMode !== 'menu' && (
+          <>
+            <Text style={s.cardTitle}>{loginMode === 'signup' ? 'Create account' : 'Email login'}</Text>
+            {loginMode === 'signup' && (
+              <TextInput
+                style={s.field} value={authName} onChangeText={setAuthName}
+                placeholder="Name" placeholderTextColor="#8e8e8e"
+                autoCapitalize="words" autoCorrect={false}
+                accessibilityLabel="Name"
+              />
+            )}
+            <TextInput
+              style={s.field} value={authEmail} onChangeText={setAuthEmail}
+              placeholder="Email" placeholderTextColor="#8e8e8e"
+              autoCapitalize="none" autoCorrect={false} keyboardType="email-address"
+              textContentType="emailAddress" accessibilityLabel="Email"
+            />
+            <TextInput
+              style={s.field} value={authPassword} onChangeText={setAuthPassword}
+              placeholder="Password" placeholderTextColor="#8e8e8e"
+              secureTextEntry autoCapitalize="none" autoCorrect={false}
+              textContentType={loginMode === 'signup' ? 'newPassword' : 'password'}
+              accessibilityLabel="Password"
+            />
+            {loginMode === 'signup' && (
+              <TextInput
+                style={s.field} value={authConfirm} onChangeText={setAuthConfirm}
+                placeholder="Confirm password" placeholderTextColor="#8e8e8e"
+                secureTextEntry autoCapitalize="none" autoCorrect={false}
+                textContentType="newPassword" accessibilityLabel="Confirm password"
+              />
+            )}
+            <Pressable
+              style={s.primaryBtn} disabled={accountBusy}
+              accessibilityLabel={loginMode === 'signup' ? 'Sign up' : 'Log in'}
+              onPress={submitEmailAuth}
+            >
+              <Text style={s.primaryBtnText}>
+                {accountBusy ? 'Working…' : loginMode === 'signup' ? 'Sign up' : 'Log in'}
+              </Text>
+            </Pressable>
+            {loginMode === 'email' && (
+              <Pressable onPress={submitForgotPassword} accessibilityLabel="Forgot password">
+                <Text style={[s.sub, { textAlign: 'center' }]}>Forgot password?</Text>
+              </Pressable>
+            )}
+            <Pressable
+              onPress={() => setLoginMode(loginMode === 'signup' ? 'email' : 'signup')}
+              accessibilityLabel={loginMode === 'signup' ? 'Already have an account, log in' : 'New here, create account'}
+            >
+              <Text style={[s.sub, { textAlign: 'center' }]}>
+                {loginMode === 'signup' ? 'Already have an account? Log in' : 'New here? Create account / Sign up'}
+              </Text>
+            </Pressable>
+          </>
+        )}
+        {!!accountNote && <Text style={s.sub}>{accountNote}</Text>}
+        <Text style={s.threadHint}>
+          Your password is hashed on the Palmy server — never saved in this app.
+          Login is saved in secure storage on this iPhone until you sign out.
+        </Text>
+      </>
+    );
+  }
+
+  function renderLoginScreen() {
+    return (
+      <KeyboardAvoidingView
+        style={{ flex: 1, backgroundColor: BG }}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+      >
+        <StatusBar style="light" />
+        <ScrollView contentContainerStyle={s.loginPage} keyboardShouldPersistTaps="handled">
+          <SparkleMark size={40} />
+          <Text style={s.pageTitle}>Palmy Agent</Text>
+          <Text style={s.sub}>Log in or create an account. Your login saves on this iPhone.</Text>
+          {renderAccountContent()}
+          {!account && !githubProfile && (
+            <>
+              <Text style={[s.sub, { textAlign: 'center' }]}>or</Text>
+              {signingIn || device ? renderGitHubContent() : (
+                <Pressable
+                  style={s.secondaryBtn} onPress={beginGitHubSignIn}
+                  accessibilityLabel="Continue with GitHub"
+                >
+                  <Text style={s.secondaryBtnText}>⎇  Continue with GitHub</Text>
+                </Pressable>
+              )}
+              {!!githubNote && !device && <Text style={s.sub}>{githubNote}</Text>}
+            </>
+          )}
+          <Pressable
+            onPress={() => setShowLogin(false)}
+            accessibilityLabel="Continue without account"
+          >
+            <Text style={[s.sub, { textAlign: 'center' }]}>Continue without account</Text>
+          </Pressable>
+        </ScrollView>
+      </KeyboardAvoidingView>
+    );
   }
 
   // Real chat-history export through the iOS share sheet (Ji picks where it
@@ -1382,6 +1869,7 @@ export default function App() {
     const showProfile = matches('account', 'profile', 'name', 'github', 'ji', githubProfile?.login ?? '');
     const showName = matches('account', 'name', 'profile', 'ji');
     const showGitHub = matches('account', 'github', 'sign in', 'sign out', 'saved sign-in', githubProfile?.login ?? '');
+    const showAccount = matches('account', 'email', 'google', 'login', 'log in', 'sign up', 'create account', 'sign out', account?.email ?? '', account?.name ?? '');
     const showTheme = matches('appearance', 'theme', 'dark', 'light', 'display');
     const showLargeText = matches('appearance', 'text size', 'larger text', 'display', 'font');
     const showWidget = matches('appearance', 'widget', 'home screen', 'display');
@@ -1401,7 +1889,7 @@ export default function App() {
     const showRepo = matches('about', 'github', 'repository', 'repo', 'source');
     const showStack = matches('about', 'stack', 'expo', 'react native', 'sqlite', 'drizzle', 'zustand');
     const anyGroup =
-      showName || showGitHub || showTheme || showLargeText || showWidget ||
+      showName || showGitHub || showAccount || showTheme || showLargeText || showWidget ||
       showVoice || showMode || showFace || showApproval || showOnDevice ||
       showHistory || showExport || showClear || showBackend ||
       showEmailSupport || showCopySupport || showVersion || showLicense ||
@@ -1418,7 +1906,7 @@ export default function App() {
           <Pressable
             style={s.profileHeader}
             accessibilityLabel={githubProfile ? `Account: ${name.trim() || 'Ji'}, GitHub @${githubProfile.login}` : 'Account: sign in with GitHub'}
-            onPress={() => { setSettingsQuery(''); setExpandedSetting('github'); }}
+            onPress={() => { setSettingsQuery(''); setExpandedSetting('account'); }}
           >
             {githubProfile?.avatarUrl ? (
               <Image source={{ uri: githubProfile.avatarUrl }} style={s.profileAvatar} />
@@ -1432,9 +1920,11 @@ export default function App() {
             <View style={{ flex: 1 }}>
               <Text style={s.profileName}>{name.trim() || 'Ji'}</Text>
               <Text style={s.profileSubtitle}>
-                {githubProfile
-                  ? `@${githubProfile.login} · GitHub signed in · saved on this iPhone`
-                  : 'GitHub not signed in · tap to sign in'}
+                {account
+                  ? `${account.email} · ${account.method === 'google' ? 'Google' : 'Email'} signed in · saved on this iPhone`
+                  : githubProfile
+                    ? `@${githubProfile.login} · GitHub signed in · saved on this iPhone`
+                    : 'Not signed in · tap to log in'}
               </Text>
             </View>
             <Text style={s.settingsChevron}>›</Text>
@@ -1465,7 +1955,7 @@ export default function App() {
           <Text style={s.sub}>No settings match “{settingsQuery.trim()}”.</Text>
         )}
 
-        {(showName || showGitHub) && (
+        {(showName || showGitHub || showAccount) && (
           <Group title="Account">
             {showName && (
               <>
@@ -1499,6 +1989,24 @@ export default function App() {
                 )}
               </>
             )}
+            {showAccount && (
+              <>
+                <Row
+                  icon="✉" iconBg="#243447" title="Account"
+                  subtitle={
+                    account
+                      ? `${account.name} · ${account.email} · ${account.method === 'google' ? 'Google' : 'Email'} · saved on this iPhone`
+                      : 'Email login, sign up, or Continue with Google'
+                  }
+                  value={account ? 'Signed in' : 'Log in'}
+                  onPress={() => togglePanel('account')}
+                  last={!showGitHub && expandedSetting !== 'account'}
+                />
+                {expandedSetting === 'account' && (
+                  <Detail>{renderAccountContent()}</Detail>
+                )}
+              </>
+            )}
             {showGitHub && (
               <>
                 <Row
@@ -1517,8 +2025,10 @@ export default function App() {
                     {renderGitHubContent()}
                     <Text style={s.sub}>
                       Saved in secure storage (iOS Keychain) — no secrets are in the app
-                      code. You approve on GitHub's own page; never paste a code,
-                      password, or token into chat.
+                      code. Your login stays saved when you close, reopen, or reload
+                      the app; only Sign out removes it. Face ID / passcode unlock
+                      never clears it. You approve on GitHub's own page; never paste
+                      a code, password, or token into chat.
                     </Text>
                   </Detail>
                 )}
@@ -1865,8 +2375,9 @@ export default function App() {
                   <Text style={s.secondaryBtnText}>Check backend</Text>
                 </Pressable>
                 <Text style={s.sub}>
-                  WhatsApp mode sends to you on WhatsApp through the approved Palmy Agent
-                  route on this server (asks before every send; text only). Voice input
+                  WhatsApp mode sends directly to you on WhatsApp through the approved
+                  Palmy Agent route on this server when you tap send (no confirmation
+                  popup; text only). Voice input
                   records on this iPhone and transcribes on this server. Photo/file attach
                   sends readable files (photos, PDF, text up to 8 MB) to Palmy with your
                   message; other files stay on this iPhone only and say so. Gemini
@@ -1993,13 +2504,14 @@ export default function App() {
   }
 
   const hasContent = input.trim().length > 0 || !!attachment;
-  const canSend = hasContent && !palmyTyping && !recording && !transcribing;
+  const canSend = hasContent && !palmyTyping && !whatsappSending && !recording && !transcribing;
 
   if (!authReady) {
     return (
       <View style={s.center}>
         <Text style={s.pageTitle}>Palmy Agent</Text>
         <ActivityIndicator color="#ececec" />
+        <Text style={s.sub}>Restoring your saved login…</Text>
       </View>
     );
   }
@@ -2010,6 +2522,12 @@ export default function App() {
         <StatusBar style="light" />
         <Text style={s.lockFace}>◎</Text>
         <Text style={s.pageTitle}>Palmy Agent is locked</Text>
+        {!!githubProfile && (
+          <Text style={[s.sub, { textAlign: 'center' }]}>
+            Signed in as @{githubProfile.login} — saved login on this iPhone.
+            Unlock to continue; no GitHub login needed.
+          </Text>
+        )}
         <Text style={[s.sub, { textAlign: 'center' }]}>
           {lockNote ??
             (faceUnlockStatusLabel(faceEnabled, faceMethod) ===
@@ -2033,18 +2551,32 @@ export default function App() {
     );
   }
 
+  if (showLogin && !account && !githubProfile) {
+    return renderLoginScreen();
+  }
+
   return (
     <View style={s.root} {...drawerPanResponder.panHandlers}>
+    {tab === 'Chat' && (
+      <View style={s.homeGradient} pointerEvents="none">
+        <View style={s.homeGradientBand1} />
+        <View style={s.homeGradientBand2} />
+        <View style={s.homeGradientBand3} />
+        <View style={s.homeGradientGlow} />
+      </View>
+    )}
     <KeyboardAvoidingView
       style={{ flex: 1 }}
       behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
     >
       <StatusBar style="light" />
 
-      {/* Minimal top bar: history · mode selector · new chat */}
+      {/* Gemini-style home top bar (Ji photo 4): round menu button,
+          Auto/mode selector, new-chat circle, honest Free pill (no paid
+          Palmy plan to upgrade to), profile avatar. */}
       <View style={s.topBar}>
         <Pressable
-          style={s.iconBtn}
+          style={s.roundBtn}
           onPress={openDrawer}
           accessibilityLabel="Open chat history"
         >
@@ -2054,38 +2586,39 @@ export default function App() {
           <Pressable
             style={s.modeBtn}
             onPress={() => setModeMenuOpen((open) => !open)}
-            accessibilityLabel={`Mode: ${mode}. Tap to change mode`}
+            accessibilityLabel={`Mode: ${mode === 'Palmy' ? 'Auto' : mode}. Tap to change mode`}
           >
-            <Text style={s.modeText}>{mode === 'Palmy' ? 'Palmy Auto' : mode}</Text>
+            <Text style={s.modeText}>{mode === 'Palmy' ? 'Auto' : mode}</Text>
             <Text style={s.modeChevron}>{modeMenuOpen ? '⌃' : '⌄'}</Text>
           </Pressable>
         ) : (
           <Text style={s.modeText}>{tab === 'Plugin' ? (pluginSection ?? 'Plugin') : tab}</Text>
         )}
         <View style={s.topBarRight}>
-          <Pressable style={s.iconBtn} onPress={newChat} accessibilityLabel="New chat">
+          <Pressable style={s.roundBtn} onPress={newChat} accessibilityLabel="New chat">
             <Text style={s.newChatIcon}>✎</Text>
           </Pressable>
           <Pressable
-            style={s.iconBtn}
-            onPress={() => { setTopMenuOpen((open) => !open); setModeMenuOpen(false); }}
-            accessibilityLabel="More options"
+            style={s.freePill}
+            onPress={() => Alert.alert('Free plan', 'Palmy Agent has no paid plan — there is nothing to upgrade to and nothing to pay.')}
+            accessibilityLabel="Free plan"
           >
-            <Text style={s.topMenuIcon}>⋯</Text>
+            <Text style={s.freePillText}>✦ Free</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => setTab('Settings')}
+            accessibilityLabel={githubProfile ? `Profile: ${name.trim() || 'Ji'}, GitHub @${githubProfile.login}` : `Profile: ${name.trim() || 'Ji'}`}
+          >
+            {githubProfile?.avatarUrl ? (
+              <Image source={{ uri: githubProfile.avatarUrl }} style={s.topAvatar} />
+            ) : (
+              <View style={[s.topAvatar, s.profileAvatarFallback]}>
+                <Text style={s.drawerAvatarInitial}>{(name.trim()[0] ?? 'J').toUpperCase()}</Text>
+              </View>
+            )}
           </Pressable>
         </View>
       </View>
-
-      {topMenuOpen && (
-        <View style={s.topMenu}>
-          <Pressable style={s.modeRow} onPress={() => { setTopMenuOpen(false); setTab('Settings'); }}>
-            <Text style={s.modeRowTitle}>Settings</Text>
-          </Pressable>
-          <Pressable style={s.modeRow} onPress={() => { setTopMenuOpen(false); exportChatHistory(); }}>
-            <Text style={s.modeRowTitle}>Export chat history</Text>
-          </Pressable>
-        </View>
-      )}
 
       {modeMenuOpen && tab === 'Chat' && (
         <View style={s.modeMenu}>
@@ -2113,15 +2646,19 @@ export default function App() {
       {tab === 'Chat' && (
         <>
           {visibleMsgs.length === 0 ? (
-            <View style={s.empty}>
-              <SparkleMark size={40} />
-              <Text style={s.greeting}>What can I help with?</Text>
-              <Text style={s.greetingSub}>Ask {mode === 'Palmy' ? 'Palmy Agent' : mode} anything</Text>
-              <View style={s.suggestionGrid}>
-                {SUGGESTIONS.map((item) => (
+            <ScrollView
+              style={{ flex: 1 }}
+              contentContainerStyle={s.empty}
+              keyboardShouldPersistTaps="handled"
+              directionalLockEnabled
+            >
+              <SparkleMark size={44} />
+              <Text style={s.greeting}>What can I help with, {name.trim() || 'Ji'}?</Text>
+              <View style={s.suggestionList}>
+                {(homeKind === 'Task' ? TASK_SUGGESTIONS : SUGGESTIONS).map((item) => (
                   <Pressable
                     key={item.title}
-                    style={s.suggestionCard}
+                    style={s.suggestionRow}
                     onPress={() =>
                       item.title === 'Check my Outlook'
                         ? openPlugin('Outlook')
@@ -2131,18 +2668,36 @@ export default function App() {
                   >
                     <Text style={s.suggestionIcon}>{item.icon}</Text>
                     <Text style={s.suggestionTitle}>{item.title}</Text>
-                    <Text style={s.suggestionHint}>{item.hint}</Text>
                   </Pressable>
                 ))}
+                {homeMoreIdeas && MORE_SUGGESTIONS.map((item) => (
+                  <Pressable
+                    key={item.title}
+                    style={s.suggestionRow}
+                    onPress={() => send(item.title)}
+                    accessibilityLabel={item.title}
+                  >
+                    <Text style={s.suggestionIcon}>{item.icon}</Text>
+                    <Text style={s.suggestionTitle}>{item.title}</Text>
+                  </Pressable>
+                ))}
+                <Pressable
+                  style={s.moreIdeasRow}
+                  onPress={() => setHomeMoreIdeas((open) => !open)}
+                  accessibilityLabel={homeMoreIdeas ? 'Show fewer ideas' : 'More ideas'}
+                >
+                  <Text style={s.moreIdeasText}>{homeMoreIdeas ? 'Show less' : 'More ideas'}</Text>
+                  <Text style={s.moreIdeasChevron}>{homeMoreIdeas ? '⌃' : '⌄'}</Text>
+                </Pressable>
               </View>
               <Text style={s.emptyNote}>
                 {mode === 'Palmy' || mode === 'Gemini' || mode === 'Grok'
-                  ? `${mode} replies are live${mode === 'Grok' ? ' once XAI_API_KEY is set on the server' : ''}. Tap + for photo/file or Plugin (Coding, Outlook, GitHub, TestFlight), mic to talk. Messages save on this iPhone.`
+                  ? `${mode} replies are live${mode === 'Grok' ? ' once XAI_API_KEY is set on the server' : ''}. Tap + for photo/file or Plugin (Coding, Outlook, GitHub, TestFlight), mic or Speak to talk. Messages save on this iPhone.`
                   : mode === 'WhatsApp'
-                    ? 'WhatsApp mode sends to you on WhatsApp via Palmy Agent — it asks before every send.'
+                    ? 'WhatsApp mode sends directly to you on WhatsApp via Palmy Agent when you tap send.'
                     : `${mode} is not connected yet — messages save locally only.`}
               </Text>
-            </View>
+            </ScrollView>
           ) : (
             <FlatList
               ref={listRef}
@@ -2239,6 +2794,57 @@ export default function App() {
             </View>
           )}
 
+          {/* WhatsApp direct-send inline state (no popup): gradient sparkle
+              pill — Sending… → Sent to you on WhatsApp, Retry on failure. */}
+          {!!whatsappStatus && mode === 'WhatsApp'
+            && whatsappStatus.conversationId === conversationId && (
+            <View
+              style={[
+                s.whatsappStatus,
+                whatsappStatus.status === 'failed' && s.whatsappStatusFailed,
+              ]}
+              accessibilityLabel={whatsappStatus.message}
+            >
+              <View style={s.whatsappGradientPurple} pointerEvents="none" />
+              <View style={s.whatsappGradientPink} pointerEvents="none" />
+              <View style={s.whatsappGradientGreen} pointerEvents="none" />
+              <SparkleMark size={20} />
+              {whatsappStatus.status === 'sending' ? (
+                <ActivityIndicator color="#7ee2a8" size="small" />
+              ) : (
+                <Text style={whatsappStatus.status === 'sent' ? s.whatsappCheck : s.whatsappBang}>
+                  {whatsappStatus.status === 'sent' ? '✓' : '!'}
+                </Text>
+              )}
+              <Text
+                style={[
+                  s.whatsappStatusText,
+                  whatsappStatus.status === 'failed' && s.whatsappStatusTextFailed,
+                ]}
+              >
+                {whatsappStatus.message}
+              </Text>
+              {whatsappStatus.status === 'failed' && (
+                <Pressable
+                  style={s.retryBtn}
+                  onPress={retryWhatsApp}
+                  accessibilityLabel="Retry WhatsApp send"
+                >
+                  <Text style={s.retryBtnText}>Retry</Text>
+                </Pressable>
+              )}
+              {whatsappStatus.status !== 'sending' && (
+                <Pressable
+                  style={s.threadDelete}
+                  onPress={() => setWhatsappStatus(null)}
+                  accessibilityLabel="Dismiss WhatsApp status"
+                >
+                  <Text style={s.threadDeleteText}>✕</Text>
+                </Pressable>
+              )}
+            </View>
+          )}
+
           {!!attachment && (
             <View style={s.attachPreview}>
               {attachment.kind === 'photo' ? (
@@ -2288,6 +2894,21 @@ export default function App() {
               Palmy/WhatsApp center, mic + blue voice/send right. Grows only
               with multiline text to a cap — never a tall empty oval. No
               usage/limit banner — Palmy has no real limit to show. */}
+          <View style={s.kindToggleWrap}>
+            <View style={s.kindToggle}>
+              {(['Chat', 'Task'] as const).map((kind) => (
+                <Pressable
+                  key={kind}
+                  style={[s.kindToggleBtn, homeKind === kind && s.kindToggleBtnActive]}
+                  onPress={() => setHomeKind(kind)}
+                  accessibilityLabel={`${kind} mode`}
+                  accessibilityState={{ selected: homeKind === kind }}
+                >
+                  <Text style={[s.kindToggleText, homeKind === kind && s.kindToggleTextActive]}>{kind}</Text>
+                </Pressable>
+              ))}
+            </View>
+          </View>
           <View style={[s.composerWrap, keyboardHeight > 0 && s.composerWrapKeyboard]}>
             <View style={s.composer}>
               <Pressable
@@ -2304,7 +2925,7 @@ export default function App() {
                 style={s.composerInput}
                 value={input}
                 onChangeText={setInput}
-                placeholder={`Ask ${mode === 'Palmy' ? 'Palmy' : mode}`}
+                placeholder={homeKind === 'Task' ? `Ask ${mode === 'Palmy' ? 'Palmy' : mode} to do a task` : `Ask ${mode === 'Palmy' ? 'Palmy' : mode}`}
                 placeholderTextColor="#8e8e8e"
                 multiline
                 textAlignVertical="center"
@@ -2319,9 +2940,9 @@ export default function App() {
               <CoolVoiceSendButton
                 hasContent={hasContent}
                 recording={recording}
-                disabled={palmyTyping || transcribing}
+                disabled={palmyTyping || whatsappSending || transcribing}
                 onPress={() => (canSend ? send() : recording ? stopVoice(false) : startVoice())}
-                accessibilityLabel={canSend ? 'Send message' : recording ? 'Stop recording and transcribe' : 'Voice input'}
+                accessibilityLabel={canSend ? 'Send message' : recording ? 'Stop recording and transcribe' : 'Speak'}
               />
             </View>
           </View>
@@ -3011,7 +3632,7 @@ const s = StyleSheet.create({
   },
   // Cool voice/send circle: blue→purple→pink gradient + glow/shadow.
   voiceSendGlow: {
-    width: 42, height: 42, borderRadius: 21,
+    minWidth: 42, height: 42, borderRadius: 21,
     shadowColor: '#a855f7', shadowOpacity: 0.65, shadowRadius: 10,
     shadowOffset: { width: 0, height: 3 }, elevation: 7,
   },
@@ -3020,7 +3641,7 @@ const s = StyleSheet.create({
     shadowColor: '#ef4444',
   },
   voiceSendCircle: {
-    flex: 1, borderRadius: 21, overflow: 'hidden',
+    width: 42, height: 42, borderRadius: 21, overflow: 'hidden',
     backgroundColor: '#2563eb',
     alignItems: 'center', justifyContent: 'center',
     borderWidth: 1, borderColor: 'rgba(255,255,255,0.28)',
@@ -3082,6 +3703,40 @@ const s = StyleSheet.create({
     paddingHorizontal: 16, paddingVertical: 8,
   },
   retryBtnText: { color: '#0d0d0d', fontSize: 14, fontWeight: '700' },
+  // Cool inline WhatsApp send state: dark glass pill, blue→purple→pink
+  // gradient glow + green WhatsApp accent, gradient sparkle, check/bang.
+  whatsappStatus: {
+    flexDirection: 'row', alignItems: 'center', gap: 9,
+    marginHorizontal: 16, marginBottom: 8,
+    backgroundColor: 'rgba(18,24,32,0.95)',
+    borderWidth: 1, borderColor: 'rgba(37,211,102,0.45)',
+    borderRadius: 999, paddingHorizontal: 14, paddingVertical: 10,
+    overflow: 'hidden',
+    shadowColor: '#25d366', shadowOpacity: 0.35, shadowRadius: 10,
+    shadowOffset: { width: 0, height: 3 }, elevation: 5,
+  },
+  whatsappStatusFailed: {
+    backgroundColor: 'rgba(42,20,24,0.95)',
+    borderColor: 'rgba(248,113,113,0.6)',
+    borderRadius: 22,
+    shadowColor: '#ef4444',
+  },
+  whatsappGradientPurple: {
+    position: 'absolute', width: 90, height: 90, borderRadius: 45,
+    backgroundColor: '#9333ea', opacity: 0.32, top: -52, left: 18,
+  },
+  whatsappGradientPink: {
+    position: 'absolute', width: 80, height: 80, borderRadius: 40,
+    backgroundColor: '#ec4899', opacity: 0.26, bottom: -50, right: 36,
+  },
+  whatsappGradientGreen: {
+    position: 'absolute', width: 70, height: 70, borderRadius: 35,
+    backgroundColor: '#25d366', opacity: 0.22, top: -40, right: -14,
+  },
+  whatsappStatusText: { flex: 1, color: TEXT, fontSize: 14, fontWeight: '600', lineHeight: 19 },
+  whatsappStatusTextFailed: { color: '#fca5a5' },
+  whatsappCheck: { color: '#25d366', fontSize: 17, fontWeight: '800' },
+  whatsappBang: { color: '#f87171', fontSize: 17, fontWeight: '800' },
   plusMenu: {
     marginHorizontal: 16, marginBottom: 8, backgroundColor: '#212121',
     borderRadius: 18, borderWidth: 1, borderColor: RAISED, padding: 6,
@@ -3134,6 +3789,7 @@ const s = StyleSheet.create({
     color: TEXT, fontSize: 34, fontWeight: '800', letterSpacing: 4, marginVertical: 6,
   },
   lockFace: { color: TEXT, fontSize: 54, marginBottom: 10 },
+  loginPage: { padding: 24, paddingTop: 72, paddingBottom: 40, gap: 6 },
 
   // Settings: grouped dark list with rounded cards, icon rows, chevrons
   settingsPage: { paddingHorizontal: 16, paddingTop: 4, paddingBottom: 40 },
