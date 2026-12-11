@@ -1,8 +1,22 @@
 # Palmy Agent — React Native + Expo + SQLite + Drizzle + Zustand
 
-Expo SDK 58 / React Native / TypeScript app for Ji. Dark Palmy Flask design, mobile-first.
-Screens: Chat (Palmy / WhatsApp / ChatGPT / Grok modes), Coding, Outlook, GitHub, TestFlight, Settings.
-Chat messages, coding drafts, and settings persist on-device in SQLite (`expo-sqlite`) through Drizzle ORM.
+[![Release](https://img.shields.io/github/v/release/iimel3952-sketch/Palmy-Agent?label=Release)](https://github.com/iimel3952-sketch/Palmy-Agent/releases)
+[![Downloads](https://img.shields.io/github/downloads/iimel3952-sketch/Palmy-Agent/total?label=Downloads)](https://github.com/iimel3952-sketch/Palmy-Agent/releases)
+![Expo SDK 58](https://img.shields.io/badge/Expo-SDK%2058-black)
+![React Native](https://img.shields.io/badge/React%20Native-TypeScript-blue)
+![SQLite](https://img.shields.io/badge/SQLite-Drizzle-green)
+![Zustand](https://img.shields.io/badge/State-Zustand-purple)
+![iPhone](https://img.shields.io/badge/iPhone-Expo%20Go-black)
+
+**Links:** [GitHub repository](https://github.com/iimel3952-sketch/Palmy-Agent) · [Latest release](https://github.com/iimel3952-sketch/Palmy-Agent/releases/latest) · [Expo](https://expo.dev) · [pmndrs/zustand](https://github.com/pmndrs/zustand)
+
+![Palmy Agent app](docs/screenshot.png)
+
+![Palmy Agent app modes](docs/palmy-agent.gif)
+
+Expo SDK 58 / React Native / TypeScript app for Ji. Clean dark chat design in the style of the ChatGPT mobile app (near-black background, minimal top bar with mode selector, chat-history drawer, "What can I help with?" empty state with suggestion chips, user bubbles + plain-text replies, rounded pill composer) with Palmy Agent branding — no ChatGPT/OpenAI logos, and it does not claim to be ChatGPT.
+Screens: Chat (Palmy / WhatsApp / ChatGPT / Grok modes), Coding, Outlook, GitHub, TestFlight, Settings — all reachable from the history drawer (menu icon, top-left). New chat is the pencil icon, top-right.
+Chat messages (grouped into threads for the history drawer), coding drafts, and settings persist on-device in SQLite (`expo-sqlite`) through Drizzle ORM. Messages saved before threads existed keep a legacy thread via migration `0001_add-conversation-id.sql`.
 
 ## Stack
 - React Native + Expo SDK 58 + TypeScript
