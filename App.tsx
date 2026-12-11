@@ -1,12 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
+  AppState,
   FlatList,
+  Image,
   KeyboardAvoidingView,
+  Linking,
   Platform,
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   View,
@@ -18,19 +23,35 @@ import { db } from './db/client';
 import { codingDrafts, messages, settings } from './db/schema';
 import migrations from './drizzle/migrations';
 import { useAppStore, Tab } from './store/useAppStore';
+import {
+  authenticateWithFace,
+  DeviceCode,
+  faceUnlockSupport,
+  FaceUnlockSupport,
+  GITHUB_DEVICE_URL,
+  GitHubProfile,
+  loadFaceUnlockEnabled,
+  pollGitHubDeviceFlow,
+  restoreGitHubSignIn,
+  saveFaceUnlockEnabled,
+  signOutGitHub,
+  startGitHubDeviceFlow,
+} from './lib/auth';
 
 // Palmy Agent — clean dark chat design in the style of the ChatGPT mobile
 // app (near-black background, minimal top bar, history drawer, pill
 // composer). Palmy Agent branding only: no ChatGPT/OpenAI logos, and this
-// app does not claim to be ChatGPT. Live WhatsApp/ChatGPT/Grok/Outlook/
-// GitHub/TestFlight actions are not connected yet and say so honestly.
+// app does not claim to be ChatGPT. GitHub sign-in (OAuth device flow,
+// saved in secure storage) and Face ID unlock are live in lib/auth.ts.
+// Live WhatsApp/ChatGPT/Grok/Outlook/TestFlight actions are not connected
+// yet and say so honestly.
 
 const MODES = ['Palmy', 'WhatsApp', 'ChatGPT', 'Grok'];
 const TABS: { tab: Tab; hint: string }[] = [
   { tab: 'Chat', hint: 'Palmy / WhatsApp / ChatGPT / Grok' },
   { tab: 'Coding', hint: 'Coding drafts, saved on device' },
   { tab: 'Outlook', hint: 'Not connected yet' },
-  { tab: 'GitHub', hint: 'Not connected yet' },
+  { tab: 'GitHub', hint: 'Sign in with GitHub' },
   { tab: 'TestFlight', hint: 'Not on TestFlight yet' },
   { tab: 'Settings', hint: 'Saved on device' },
 ];
@@ -79,6 +100,195 @@ export default function App() {
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const listRef = useRef<FlatList<Msg>>(null);
+
+  // GitHub sign-in (saved in secure storage, restored on launch)
+  const [githubProfile, setGithubProfile] = useState<GitHubProfile | null>(null);
+  const [githubNote, setGithubNote] = useState<string | null>(null);
+  const [device, setDevice] = useState<DeviceCode | null>(null);
+  const [signingIn, setSigningIn] = useState(false);
+  const pollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pollDeadline = useRef(0);
+
+  // Face ID unlock (passkey-style; true WebAuthn passkeys need a native build)
+  const [faceEnabled, setFaceEnabled] = useState(false);
+  const [faceSupport, setFaceSupport] = useState<FaceUnlockSupport | null>(null);
+  const [locked, setLocked] = useState(false);
+  const [lockNote, setLockNote] = useState<string | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const authenticating = useRef(false);
+  const faceEnabledRef = useRef(false);
+  faceEnabledRef.current = faceEnabled;
+
+  const unlockWithFace = useCallback(async () => {
+    if (authenticating.current) return;
+    authenticating.current = true;
+    try {
+      const result = await authenticateWithFace('Unlock Palmy Agent');
+      if (result.success) {
+        setLocked(false);
+        setLockNote(null);
+      } else {
+        setLocked(true);
+        setLockNote(result.message);
+      }
+    } finally {
+      authenticating.current = false;
+    }
+  }, []);
+
+  // On launch: restore saved GitHub sign-in + Face ID setting. If Face ID
+  // unlock is on, the app starts locked and prompts right away.
+  useEffect(() => {
+    (async () => {
+      const [restore, faceOn, support] = await Promise.all([
+        restoreGitHubSignIn(),
+        loadFaceUnlockEnabled(),
+        faceUnlockSupport(),
+      ]);
+      if (restore.status === 'signed-in') {
+        setGithubProfile(restore.profile);
+        setGithubNote(
+          restore.verified
+            ? 'Signed in and saved on this iPhone — you stay signed in when you close and reopen the app.'
+            : 'Signed in (saved on this iPhone). Could not re-check with GitHub just now — no connection?',
+        );
+      } else if (restore.status === 'expired') {
+        setGithubNote('Your saved GitHub sign-in expired or was revoked. Sign in again.');
+      }
+      setFaceSupport(support);
+      setFaceEnabled(faceOn);
+      setAuthReady(true);
+      if (faceOn) {
+        setLocked(true);
+        unlockWithFace();
+      }
+    })();
+  }, [unlockWithFace]);
+
+  // Returning to the app re-locks it when Face ID unlock is on. The Face ID
+  // prompt itself flips AppState, so ignore changes while authenticating.
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (state) => {
+      if (!faceEnabledRef.current || authenticating.current) return;
+      if (state === 'background') setLocked(true);
+      if (state === 'active') {
+        setLocked((wasLocked) => {
+          if (wasLocked) unlockWithFace();
+          return wasLocked;
+        });
+      }
+    });
+    return () => sub.remove();
+  }, [unlockWithFace]);
+
+  useEffect(() => () => {
+    if (pollTimer.current) clearTimeout(pollTimer.current);
+  }, []);
+
+  async function beginGitHubSignIn() {
+    if (signingIn) return;
+    setSigningIn(true);
+    setGithubNote(null);
+    try {
+      const code = await startGitHubDeviceFlow();
+      setDevice(code);
+      pollDeadline.current = Date.now() + code.expiresIn * 1000;
+      schedulePoll(code, code.interval);
+      Linking.openURL(code.verificationUriComplete || code.verificationUri).catch(() => {});
+    } catch (e) {
+      setSigningIn(false);
+      setGithubNote(e instanceof Error ? e.message : 'GitHub sign-in could not start.');
+    }
+  }
+
+  function schedulePoll(code: DeviceCode, intervalSec: number) {
+    if (pollTimer.current) clearTimeout(pollTimer.current);
+    pollTimer.current = setTimeout(async () => {
+      if (Date.now() > pollDeadline.current) {
+        setSigningIn(false);
+        setDevice(null);
+        setGithubNote('That sign-in code expired. Tap Sign in with GitHub for a new code.');
+        return;
+      }
+      const result = await pollGitHubDeviceFlow(code);
+      if (result.status === 'pending') {
+        schedulePoll(code, intervalSec);
+      } else if (result.status === 'slow_down') {
+        schedulePoll(code, result.interval);
+      } else if (result.status === 'authorized') {
+        setSigningIn(false);
+        setDevice(null);
+        setGithubProfile(result.profile);
+        setGithubNote(
+          `Signed in as @${result.profile.login}. Saved on this iPhone — close and reopen the app and you stay signed in.`,
+        );
+      } else {
+        setSigningIn(false);
+        setDevice(null);
+        setGithubNote(
+          result.status === 'expired'
+            ? 'That sign-in code expired. Tap Sign in with GitHub for a new code.'
+            : result.status === 'denied'
+              ? 'Sign-in was denied on GitHub. Nothing was saved.'
+              : result.message,
+        );
+      }
+    }, Math.max(intervalSec, 5) * 1000);
+  }
+
+  function cancelGitHubSignIn() {
+    if (pollTimer.current) clearTimeout(pollTimer.current);
+    setSigningIn(false);
+    setDevice(null);
+    setGithubNote('Sign-in cancelled. Nothing was saved.');
+  }
+
+  function confirmSignOut() {
+    Alert.alert('Sign out of GitHub?', 'This removes the saved GitHub sign-in from this iPhone.', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Sign out',
+        style: 'destructive',
+        onPress: async () => {
+          await signOutGitHub();
+          setGithubProfile(null);
+          setGithubNote('Signed out. The saved sign-in was removed from this iPhone.');
+        },
+      },
+    ]);
+  }
+
+  async function toggleFaceUnlock(on: boolean) {
+    if (!on) {
+      // Turning it off requires proving it's Ji first.
+      const result = await authenticateWithFace('Turn off Face ID unlock');
+      if (!result.success) {
+        Alert.alert('Still on', result.message ?? 'Face ID unlock stays on.');
+        return;
+      }
+      await saveFaceUnlockEnabled(false);
+      setFaceEnabled(false);
+      setLocked(false);
+      return;
+    }
+    const support = faceSupport ?? (await faceUnlockSupport());
+    setFaceSupport(support);
+    if (!support.available) {
+      Alert.alert(`${support.label} not available`, support.reason ?? 'Face ID is not available here.');
+      return;
+    }
+    const result = await authenticateWithFace('Turn on Face ID unlock');
+    if (!result.success) {
+      Alert.alert('Not turned on', result.message ?? 'Face ID unlock was not turned on.');
+      return;
+    }
+    await saveFaceUnlockEnabled(true);
+    setFaceEnabled(true);
+    Alert.alert(
+      'Face ID unlock on',
+      'Palmy Agent will ask for Face ID when you open it or come back to it. Your saved GitHub sign-in stays behind the lock.',
+    );
+  }
 
   const load = useCallback(async () => {
     if (!success) return;
@@ -196,6 +406,65 @@ export default function App() {
     Alert.alert('Saved', 'Coding draft saved in SQLite on this device.');
   }
 
+  function renderGitHubCard() {
+    return (
+      <View style={s.card}>
+        {githubProfile ? (
+          <View style={s.profileRow}>
+            {!!githubProfile.avatarUrl && (
+              <Image source={{ uri: githubProfile.avatarUrl }} style={s.avatar} />
+            )}
+            <View style={{ flex: 1 }}>
+              <Text style={s.cardTitle}>
+                {githubProfile.name ? `${githubProfile.name} ` : ''}@{githubProfile.login}
+              </Text>
+              <Text style={s.threadHint}>GitHub · signed in · saved on this iPhone</Text>
+            </View>
+          </View>
+        ) : (
+          <>
+            <Text style={s.cardTitle}>GitHub</Text>
+            <Text style={s.body}>
+              Sign in once and the app saves you — close it, reopen it, you are still signed in.
+            </Text>
+          </>
+        )}
+        {!!githubNote && <Text style={s.sub}>{githubNote}</Text>}
+        {device && (
+          <View style={s.deviceBox}>
+            <Text style={s.sub}>Enter this code on GitHub:</Text>
+            <Text style={s.deviceCode}>{device.userCode}</Text>
+            <Text style={s.sub}>
+              Approve at {GITHUB_DEVICE_URL.replace('https://', '')}, then come back here.
+              Waiting for GitHub…
+            </Text>
+            <Pressable
+              style={s.secondaryBtn}
+              onPress={() =>
+                Linking.openURL(device.verificationUriComplete || device.verificationUri).catch(() => {})
+              }
+            >
+              <Text style={s.secondaryBtnText}>Open github.com/login/device</Text>
+            </Pressable>
+          </View>
+        )}
+        {signingIn ? (
+          <Pressable style={s.secondaryBtn} onPress={cancelGitHubSignIn}>
+            <Text style={s.secondaryBtnText}>Cancel sign-in</Text>
+          </Pressable>
+        ) : githubProfile ? (
+          <Pressable style={s.secondaryBtn} onPress={confirmSignOut}>
+            <Text style={s.secondaryBtnText}>Sign out of GitHub</Text>
+          </Pressable>
+        ) : (
+          <Pressable style={s.primaryBtn} onPress={beginGitHubSignIn}>
+            <Text style={s.primaryBtnText}>Sign in with GitHub</Text>
+          </Pressable>
+        )}
+      </View>
+    );
+  }
+
   if (error) {
     return (
       <View style={s.center}>
@@ -214,6 +483,35 @@ export default function App() {
   }
 
   const canSend = input.trim().length > 0;
+
+  if (!authReady) {
+    return (
+      <View style={s.center}>
+        <Text style={s.pageTitle}>Palmy Agent</Text>
+        <ActivityIndicator color="#ececec" />
+      </View>
+    );
+  }
+
+  if (locked) {
+    return (
+      <View style={s.center}>
+        <StatusBar style="light" />
+        <Text style={s.lockFace}>◎</Text>
+        <Text style={s.pageTitle}>Palmy Agent is locked</Text>
+        <Text style={[s.sub, { textAlign: 'center' }]}>
+          {lockNote ?? 'Use Face ID to unlock. Your saved GitHub sign-in stays behind this lock.'}
+        </Text>
+        <Pressable style={[s.primaryBtn, { alignSelf: 'stretch' }]} onPress={unlockWithFace}>
+          <Text style={s.primaryBtnText}>Unlock with Face ID</Text>
+        </Pressable>
+        <Text style={[s.sub, { textAlign: 'center', fontSize: 13 }]}>
+          Passkey-style face unlock for this app. True WebAuthn passkeys need a
+          development/production build, not Expo Go.
+        </Text>
+      </View>
+    );
+  }
 
   return (
     <KeyboardAvoidingView
@@ -416,7 +714,27 @@ export default function App() {
         </ScrollView>
       )}
 
-      {(['Outlook', 'GitHub', 'TestFlight'] as Tab[]).includes(tab) && (
+      {tab === 'GitHub' && (
+        <ScrollView contentContainerStyle={s.page}>
+          <Text style={s.pageTitle}>GitHub</Text>
+          <Text style={s.sub}>
+            Sign in with GitHub once — the app saves your sign-in in secure storage on this
+            iPhone, so closing and reopening the app keeps you signed in. You approve on
+            GitHub's own page; never paste a code, password, or token into chat.
+          </Text>
+          {renderGitHubCard()}
+          <Text style={s.sub}>
+            Steps: tap Sign in with GitHub → GitHub opens → enter the code shown here if asked →
+            tap Authorize → come back to Palmy Agent. It finishes by itself and shows your
+            username and avatar.
+          </Text>
+          <Text style={s.sub}>
+            Sends, writes, invites, and uploads still require Ji approval before they ever run.
+          </Text>
+        </ScrollView>
+      )}
+
+      {(['Outlook', 'TestFlight'] as Tab[]).includes(tab) && (
         <ScrollView contentContainerStyle={s.page}>
           <Text style={s.pageTitle}>{tab}</Text>
           <Text style={s.sub}>
@@ -437,8 +755,37 @@ export default function App() {
         <ScrollView contentContainerStyle={s.page} keyboardShouldPersistTaps="handled">
           <Text style={s.pageTitle}>Settings</Text>
           <Text style={s.sub}>
-            Saved in SQLite on this device. No secrets/API keys/passwords/tokens in this app.
+            Saved in SQLite on this device. GitHub sign-in is saved in secure storage
+            (iOS Keychain) — no secrets are in the app code.
           </Text>
+          {renderGitHubCard()}
+          <View style={s.card}>
+            <View style={s.profileRow}>
+              <View style={{ flex: 1 }}>
+                <Text style={s.cardTitle}>Face ID unlock</Text>
+                <Text style={s.threadHint}>
+                  Passkey-style face unlock when opening or returning to the app
+                </Text>
+              </View>
+              <Switch
+                value={faceEnabled}
+                onValueChange={toggleFaceUnlock}
+                accessibilityLabel="Require Face ID when opening Palmy Agent"
+              />
+            </View>
+            <Text style={s.sub}>
+              {faceSupport && !faceSupport.available
+                ? faceSupport.reason
+                : faceEnabled
+                  ? 'On. Palmy Agent locks when you leave it and asks for Face ID when you come back. If Face ID is cancelled, the app stays locked with a retry button.'
+                  : 'Off. Turn it on and Palmy Agent asks for Face ID when you open it or come back to it.'}
+            </Text>
+            <Text style={s.sub}>
+              Honest note: this is Face ID unlock for this app, not a true WebAuthn passkey.
+              True passkeys need a development/production build with native entitlements —
+              Expo Go cannot do them, so this app does not fake one.
+            </Text>
+          </View>
           <Text style={s.label}>Name</Text>
           <TextInput
             style={s.field}
@@ -544,8 +891,30 @@ export default function App() {
                   {tab === t && <Text style={s.check}>✓</Text>}
                 </Pressable>
               ))}
+              <Text style={s.drawerSection}>Account</Text>
+              <Pressable
+                style={s.threadRow}
+                onPress={() => { setTab('GitHub'); setDrawerOpen(false); }}
+              >
+                {githubProfile?.avatarUrl ? (
+                  <Image source={{ uri: githubProfile.avatarUrl }} style={s.avatarSmall} />
+                ) : (
+                  <View style={s.avatarSmall} />
+                )}
+                <View style={{ flex: 1 }}>
+                  <Text style={s.threadTitle}>
+                    {githubProfile ? `@${githubProfile.login}` : 'Sign in with GitHub'}
+                  </Text>
+                  <Text style={s.threadHint}>
+                    {githubProfile
+                      ? 'GitHub · signed in · saved on this iPhone'
+                      : 'Stays signed in when you reopen the app'}
+                  </Text>
+                </View>
+              </Pressable>
               <Text style={s.drawerFoot}>
-                Chats, drafts, and settings save on this iPhone in SQLite. Nothing is sent anywhere yet.
+                Chats, drafts, and settings save on this iPhone in SQLite.
+                {faceEnabled ? ' Face ID unlock is on.' : ''}
               </Text>
             </ScrollView>
           </View>
@@ -694,6 +1063,19 @@ const s = StyleSheet.create({
   },
   cardTitle: { color: TEXT, fontSize: 16, fontWeight: '700' },
   danger: { color: '#f87171', fontWeight: '600', marginTop: 4 },
+  profileRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  avatar: { width: 48, height: 48, borderRadius: 24, backgroundColor: RAISED },
+  avatarSmall: {
+    width: 34, height: 34, borderRadius: 17, backgroundColor: RAISED, marginRight: 10,
+  },
+  deviceBox: {
+    backgroundColor: '#212121', borderWidth: 1, borderColor: RAISED,
+    borderRadius: 16, padding: 14, marginVertical: 7, alignItems: 'center',
+  },
+  deviceCode: {
+    color: TEXT, fontSize: 34, fontWeight: '800', letterSpacing: 4, marginVertical: 6,
+  },
+  lockFace: { color: TEXT, fontSize: 54, marginBottom: 10 },
 
   // History drawer
   drawerOverlay: {

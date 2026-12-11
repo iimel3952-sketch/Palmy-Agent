@@ -25,7 +25,14 @@
       "favicon": "./assets/favicon.png"
     },
     "plugins": [
-      "expo-sqlite"
+      "expo-sqlite",
+      "expo-secure-store",
+      [
+        "expo-local-authentication",
+        {
+          "faceIDPermission": "Allow Palmy Agent to use Face ID to unlock the app."
+        }
+      ]
     ],
     "scheme": "palmy-agent"
   }
